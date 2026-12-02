@@ -14,6 +14,7 @@ interface FeaturedPropertiesProps {
   t: Translations['featured'];
   lang?: Language;
   currentUserId?: string;
+  currentUserEmail?: string;
   onDeleteProperty?: (propertyId: string) => Promise<void> | void;
 }
 
@@ -27,6 +28,7 @@ export const FeaturedProperties: React.FC<FeaturedPropertiesProps> = ({
   t,
   lang = 'fr',
   currentUserId,
+  currentUserEmail,
   onDeleteProperty,
 }) => {
   const [startIndex, setStartIndex] = useState(0);
@@ -105,6 +107,7 @@ export const FeaturedProperties: React.FC<FeaturedPropertiesProps> = ({
                 t={t}
                 lang={lang}
                 currentUserId={currentUserId}
+                currentUserEmail={currentUserEmail}
                 onDeleteProperty={onDeleteProperty}
               />
             ))}

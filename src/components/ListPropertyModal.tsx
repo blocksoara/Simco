@@ -64,6 +64,7 @@ import {
   fetchSasPayStatus,
   cancelSasPayCheckout,
 } from '../utils/saspayClient.ts';
+import { recordLocalCreatedListingId } from '../utils/propertyOwnership.ts';
 
 interface ListPropertyModalProps {
   isOpen: boolean;
@@ -437,6 +438,7 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
           : ['Utilities Available', 'Zoned Residential', 'Prime Location']
         : ['Architecture moderne', 'Haute performance énergétique', 'Finitions de prestige'],
       authorUid: user?.uid || 'advertiser',
+      authorEmail: (user?.email || email || '').trim().toLowerCase() || undefined,
       createdAt: new Date().toISOString(),
       paymentStatus: 'PAID',
       paymentReference: paymentRef || `saspay-sim-${Date.now()}`,
@@ -807,6 +809,7 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
     // Persist to Firestore
     try {
       await setDoc(doc(db, 'properties', newProp.id), newProp);
+      recordLocalCreatedListingId(newProp.id);
     } catch (err) {
       console.warn('Firestore property save error:', err);
     }

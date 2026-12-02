@@ -26,6 +26,7 @@ export interface Property {
   parking?: string;
   features?: string[];
   authorUid?: string;
+  authorEmail?: string;
   createdAt?: string;
   featured?: boolean;
   badge?: string;

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Heart, Bed, Bath, Maximize2, Play, Image as ImageIcon, Trash2, Award } from 'lucide-react';
 import { Property } from '../types.ts';
 import { Translations, Language, translatePropertyType } from '../i18n/translations.ts';
+import { isPropertyOwnedByUser } from '../utils/propertyOwnership.ts';
 
 interface PropertyCardProps {
   property: Property;
@@ -11,6 +12,7 @@ interface PropertyCardProps {
   t: Translations['featured'];
   lang?: Language;
   currentUserId?: string;
+  currentUserEmail?: string;
   onDeleteProperty?: (propertyId: string) => Promise<void> | void;
 }
 
@@ -22,6 +24,7 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   t,
   lang = 'fr',
   currentUserId,
+  currentUserEmail,
   onDeleteProperty,
 }) => {
   const [showConfirmDelete, setShowConfirmDelete] = useState(false);
@@ -35,8 +38,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
   const hasVideo = !!property.video;
 
 
-  // Check if current user is author of this listing
-  const isAuthor = Boolean(currentUserId && property.authorUid && property.authorUid === currentUserId);
+  // Check if current user owns this listing (by UID, authorEmail, agent email, or same-browser draft)
+  const isAuthor = isPropertyOwnedByUser(property, currentUserId, currentUserEmail);
 
   const handleDelete = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -44,6 +47,8 @@ export const PropertyCard: React.FC<PropertyCardProps> = ({
     setIsDeleting(true);
     try {
       await onDeleteProperty(property.id);
+    } catch (err) {
+      console.warn('Delete listing action failed:', err);
     } finally {
       setIsDeleting(false);
       setShowConfirmDelete(false);

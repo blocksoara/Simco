@@ -439,6 +439,7 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
           badge,
         ],
         authorUid: user?.uid || 'admin_owner',
+        authorEmail: (user?.email || agentEmail || '').trim().toLowerCase() || undefined,
         createdAt: new Date().toISOString(),
         featured: isFeatured,
         badge,

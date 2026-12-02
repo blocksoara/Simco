@@ -28,6 +28,15 @@ import {
   sanitizePropertyForPersistence,
   fetchSasPayStatus,
 } from './utils/saspayClient.ts';
+import {
+  testFirestoreConnection,
+  handleFirestoreError,
+  OperationType,
+} from './utils/firestoreErrors.ts';
+import {
+  removeLocalCreatedListingId,
+  recordLocalCreatedListingId,
+} from './utils/propertyOwnership.ts';
 
 const PropertyDetailModal = lazy(() =>
   import('./components/PropertyDetailModal.tsx').then((m) => ({ default: m.PropertyDetailModal }))
@@ -109,9 +118,13 @@ export default function App() {
         sessionStorage.getItem('homeluxe_admin_auth') === 'true')
     );
   });
-  const [notification, setNotification] = useState<string | null>(null);
+  const [notification, setNotification] = useState<{ message: string; isError?: boolean } | null>(null);
   const [restoredDraft, setRestoredDraft] = useState<PendingSasPayDraft | null>(null);
   const [restoredStep, setRestoredStep] = useState<'checkout' | 'success' | undefined>(undefined);
+
+  useEffect(() => {
+    void testFirestoreConnection();
+  }, []);
 
   // Hidden Admin Panel triggers: Ctrl+Shift+A or #admin in URL
   useEffect(() => {
@@ -181,6 +194,7 @@ export default function App() {
         });
         try {
           await setDoc(doc(db, 'properties', confirmedProp.id), confirmedProp);
+          recordLocalCreatedListingId(confirmedProp.id);
         } catch (err) {
           console.warn('Firestore save on SasPay return error:', err);
         }
@@ -195,11 +209,13 @@ export default function App() {
         setIsListPropertyOpen(true);
       } else {
         clearPendingPaymentDraft();
-        setNotification(
-          lang === 'fr'
-            ? 'La session de paiement SasPay a expiré ou a été annulée.'
-            : 'The SasPay payment session expired or was cancelled.'
-        );
+        setNotification({
+          message:
+            lang === 'fr'
+              ? 'La session de paiement SasPay a expiré ou a été annulée.'
+              : 'The SasPay payment session expired or was cancelled.',
+          isError: true,
+        });
         setTimeout(() => setNotification(null), 5000);
       }
     })();
@@ -219,68 +235,67 @@ export default function App() {
       const unsub = onSnapshot(
         propertiesCol,
         (snapshot) => {
-          if (!snapshot.empty) {
-            const firestoreProps: Property[] = [];
-            snapshot.forEach((docSnap) => {
-              const data = docSnap.data();
-              const defaultLuxuryPhoto =
-                'https://images.unsplash.com/photo-1613977257363-707ba9348227?auto=format&fit=crop&w=1600&q=80';
-              const rawImage = typeof data.image === 'string' ? data.image.trim() : '';
-              const isClean = rawImage && rawImage !== 'data:,' && rawImage.length > 30;
-              const safeImage = isClean ? rawImage : defaultLuxuryPhoto;
-              const rawImages = Array.isArray(data.images) ? data.images : rawImage ? [rawImage] : [];
-              const cleanImages = rawImages.filter(
-                (img: string) => img && typeof img === 'string' && img !== 'data:,' && img.trim().length > 30
-              );
+          const firestoreProps: Property[] = [];
+          snapshot.forEach((docSnap) => {
+            const data = docSnap.data();
+            const defaultLuxuryPhoto =
+              'https://images.unsplash.com/photo-1613977257363-707ba9348227?auto=format&fit=crop&w=1600&q=80';
+            const rawImage = typeof data.image === 'string' ? data.image.trim() : '';
+            const isClean = rawImage && rawImage !== 'data:,' && rawImage.length > 30;
+            const safeImage = isClean ? rawImage : defaultLuxuryPhoto;
+            const rawImages = Array.isArray(data.images) ? data.images : rawImage ? [rawImage] : [];
+            const cleanImages = rawImages.filter(
+              (img: string) => img && typeof img === 'string' && img !== 'data:,' && img.trim().length > 30
+            );
 
-              firestoreProps.push({
-                id: docSnap.id,
-                status: data.status || 'FOR SALE',
-                price: String(data.price || ''),
-                rawPrice: typeof data.rawPrice === 'number' ? data.rawPrice : Number(data.rawPrice) || 0,
-                currency: data.currency,
-                currencySymbol: data.currencySymbol,
-                period: data.period || '',
-                address: String(data.address || ''),
-                location: String(data.location || ''),
-                city: String(data.city || ''),
-                state: String(data.state || ''),
-                zip: String(data.zip || ''),
-                country: String(data.country || ''),
-                beds: typeof data.beds === 'number' ? data.beds : Number(data.beds) || 0,
-                baths: typeof data.baths === 'number' ? data.baths : Number(data.baths) || 0,
-                sqFt: String(data.sqFt || ''),
-                image: safeImage,
-                images: cleanImages.length > 0 ? cleanImages : [safeImage],
-                video: data.video || undefined,
-                type: String(data.type || 'Single Family Home'),
-                description: String(data.description || ''),
-                yearBuilt: data.yearBuilt,
-                parking: data.parking,
-                features: Array.isArray(data.features) ? data.features : [],
-                authorUid: data.authorUid,
-                createdAt: data.createdAt,
-                featured: data.featured,
-                badge: data.badge,
-                isAdminListing: data.isAdminListing,
-                isArchived: data.isArchived,
-                paymentStatus: data.paymentStatus,
-                paymentReference: data.paymentReference,
-                paymentAmount: data.paymentAmount,
-                paidAt: data.paidAt,
-                agent: data.agent,
-              });
+            firestoreProps.push({
+              id: docSnap.id,
+              status: data.status || 'FOR SALE',
+              price: String(data.price || ''),
+              rawPrice: typeof data.rawPrice === 'number' ? data.rawPrice : Number(data.rawPrice) || 0,
+              currency: data.currency,
+              currencySymbol: data.currencySymbol,
+              period: data.period || '',
+              address: String(data.address || ''),
+              location: String(data.location || ''),
+              city: String(data.city || ''),
+              state: String(data.state || ''),
+              zip: String(data.zip || ''),
+              country: String(data.country || ''),
+              beds: typeof data.beds === 'number' ? data.beds : Number(data.beds) || 0,
+              baths: typeof data.baths === 'number' ? data.baths : Number(data.baths) || 0,
+              sqFt: String(data.sqFt || ''),
+              image: safeImage,
+              images: cleanImages.length > 0 ? cleanImages : [safeImage],
+              video: data.video || undefined,
+              type: String(data.type || 'Single Family Home'),
+              description: String(data.description || ''),
+              yearBuilt: data.yearBuilt,
+              parking: data.parking,
+              features: Array.isArray(data.features) ? data.features : [],
+              authorUid: data.authorUid,
+              authorEmail: data.authorEmail,
+              createdAt: data.createdAt,
+              featured: data.featured,
+              badge: data.badge,
+              isAdminListing: data.isAdminListing,
+              isArchived: data.isArchived,
+              paymentStatus: data.paymentStatus,
+              paymentReference: data.paymentReference,
+              paymentAmount: data.paymentAmount,
+              paidAt: data.paidAt,
+              agent: data.agent,
             });
+          });
 
-            const uniqueMap = new Map<string, Property>();
-            firestoreProps.forEach((p) => uniqueMap.set(p.id, p));
-            FEATURED_PROPERTIES.forEach((p) => {
-              if (!uniqueMap.has(p.id)) {
-                uniqueMap.set(p.id, p);
-              }
-            });
-            setPropertiesList(Array.from(uniqueMap.values()));
-          }
+          const uniqueMap = new Map<string, Property>();
+          firestoreProps.forEach((p) => uniqueMap.set(p.id, p));
+          FEATURED_PROPERTIES.forEach((p) => {
+            if (!uniqueMap.has(p.id)) {
+              uniqueMap.set(p.id, p);
+            }
+          });
+          setPropertiesList(Array.from(uniqueMap.values()));
         },
         (err) => {
           console.warn('Firestore onSnapshot properties error:', err);
@@ -335,18 +350,36 @@ export default function App() {
   const handleDeleteProperty = async (propertyId: string) => {
     try {
       await deleteDoc(doc(db, 'properties', propertyId));
+      removeLocalCreatedListingId(propertyId);
     } catch (err) {
-      console.warn('Firestore property delete error:', err);
+      try {
+        handleFirestoreError(err, OperationType.DELETE, `properties/${propertyId}`);
+      } catch {
+        // Error already logged in structured FirestoreErrorInfo format
+      }
+      setNotification({
+        message:
+          lang === 'fr'
+            ? 'Impossible de supprimer cette annonce (erreur serveur ou droits insuffisants). Veuillez réessayer.'
+            : 'Unable to delete this listing (server error or insufficient permissions). Please try again.',
+        isError: true,
+      });
+      setTimeout(() => {
+        setNotification(null);
+      }, 5000);
+      return;
     }
+
     setPropertiesList((prev) => prev.filter((p) => p.id !== propertyId));
     if (selectedProperty?.id === propertyId) {
       setSelectedProperty(null);
     }
-    setNotification(
-      lang === 'fr'
-        ? 'Votre annonce a été supprimée avec succès !'
-        : 'Your listing has been successfully deleted!'
-    );
+    setNotification({
+      message:
+        lang === 'fr'
+          ? 'Votre annonce a été supprimée avec succès !'
+          : 'Your listing has been successfully deleted!',
+    });
     setTimeout(() => {
       setNotification(null);
     }, 4000);
@@ -627,6 +660,7 @@ export default function App() {
           t={t.featured}
           lang={lang}
           currentUserId={user?.uid}
+          currentUserEmail={user?.email || undefined}
           onDeleteProperty={handleDeleteProperty}
         />
 
@@ -665,6 +699,7 @@ export default function App() {
             t={t.modals.propertyDetail}
             featuredT={t.featured}
             currentUserId={user?.uid}
+            currentUserEmail={user?.email || undefined}
             onDeleteProperty={handleDeleteProperty}
             lang={lang}
           />
@@ -786,9 +821,19 @@ export default function App() {
 
       {/* Toast Notification */}
       {notification && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#082653] text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 animate-in slide-in-from-bottom-3 border border-slate-700 max-w-sm">
-          <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-          <span className="text-xs font-semibold">{notification}</span>
+        <div
+          className={`fixed bottom-6 right-6 z-50 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 animate-in slide-in-from-bottom-3 border max-w-sm ${
+            notification.isError
+              ? 'bg-red-700 border-red-500'
+              : 'bg-[#082653] border-slate-700'
+          }`}
+        >
+          <CheckCircle2
+            className={`w-5 h-5 shrink-0 ${
+              notification.isError ? 'text-red-200' : 'text-emerald-400'
+            }`}
+          />
+          <span className="text-xs font-semibold">{notification.message}</span>
         </div>
       )}
     </div>

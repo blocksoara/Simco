@@ -27,6 +27,7 @@ import {
 import { doc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase.ts';
 import { formatVideoEmbedUrl } from '../utils/media.ts';
+import { isPropertyOwnedByUser } from '../utils/propertyOwnership.ts';
 
 interface PropertyDetailModalProps {
   property: Property | null;
@@ -36,6 +37,7 @@ interface PropertyDetailModalProps {
   t: Translations['modals']['propertyDetail'];
   featuredT: Translations['featured'];
   currentUserId?: string;
+  currentUserEmail?: string;
   onDeleteProperty?: (propertyId: string) => Promise<void> | void;
   lang?: Language;
 }
@@ -48,6 +50,7 @@ export const PropertyDetailModal: React.FC<PropertyDetailModalProps> = ({
   t,
   featuredT,
   currentUserId,
+  currentUserEmail,
   onDeleteProperty,
   lang = 'fr',
 }) => {
@@ -526,7 +529,7 @@ export const PropertyDetailModal: React.FC<PropertyDetailModalProps> = ({
           </div>
 
           {/* Advertiser Controls Section */}
-          {property && currentUserId && property.authorUid && property.authorUid === currentUserId && onDeleteProperty && (
+          {property && isPropertyOwnedByUser(property, currentUserId, currentUserEmail) && onDeleteProperty && (
             <div className="bg-amber-50/80 border border-amber-200/90 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 shadow-2xs">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-full bg-amber-500/20 text-amber-800 flex items-center justify-center shrink-0">
@@ -599,6 +602,9 @@ export const PropertyDetailModal: React.FC<PropertyDetailModalProps> = ({
                       }
                       setShowDeleteConfirm(false);
                       onClose();
+                    } catch (err) {
+                      console.warn('Delete listing detail failed:', err);
+                      setShowDeleteConfirm(false);
                     } finally {
                       setIsDeleting(false);
                     }

@@ -3,6 +3,7 @@ import { X, Search, Award } from 'lucide-react';
 import { Property } from '../types.ts';
 import { PropertyCard } from './PropertyCard.tsx';
 import { Translations, Language, getSortedCountries } from '../i18n/translations.ts';
+import { isPropertyOwnedByUser } from '../utils/propertyOwnership.ts';
 
 interface AllPropertiesModalProps {
   isOpen: boolean;
@@ -53,18 +54,9 @@ export const AllPropertiesModal: React.FC<AllPropertiesModalProps> = ({
 
   const sortedCountries = getSortedCountries(lang);
 
-  // Match by authorUid OR by advertiser email for seamless cross-device account syncing
-  const isUserListing = (p: Property) => {
-    if (currentUserId && p.authorUid === currentUserId) return true;
-    if (
-      currentUserEmail &&
-      p.agent?.email &&
-      p.agent.email.toLowerCase().trim() === currentUserEmail.toLowerCase().trim()
-    ) {
-      return true;
-    }
-    return false;
-  };
+  // Match via unified ownership helper (UID, authorEmail, agent.email, local fallback UID, or guest draft)
+  const isUserListing = (p: Property) =>
+    isPropertyOwnedByUser(p, currentUserId, currentUserEmail);
 
   // Count user listings across devices
   const myPropertiesCount = properties.filter(isUserListing).length;
@@ -191,7 +183,7 @@ export const AllPropertiesModal: React.FC<AllPropertiesModalProps> = ({
               {t.forRentTab}
             </button>
 
-            {currentUserId && (
+            {(currentUserId || currentUserEmail) && (
               <button
                 onClick={() => setFilterType('my-listings')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-all flex items-center gap-1.5 ${
@@ -286,6 +278,7 @@ export const AllPropertiesModal: React.FC<AllPropertiesModalProps> = ({
                 t={featuredT}
                 lang={lang}
                 currentUserId={currentUserId}
+                currentUserEmail={currentUserEmail}
                 onDeleteProperty={onDeleteProperty}
               />
             ))}

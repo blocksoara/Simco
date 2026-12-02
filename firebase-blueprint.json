@@ -37,6 +37,7 @@
         "type": { "type": "string" },
         "description": { "type": "string" },
         "authorUid": { "type": "string" },
+        "authorEmail": { "type": "string" },
         "createdAt": { "type": "string" }
       },
       "required": ["id", "status", "price", "rawPrice", "address", "country", "type"]
