@@ -26,6 +26,8 @@ import {
   Crown,
   Map,
   Sparkles,
+  Smartphone,
+  KeyRound,
 } from 'lucide-react';
 import { Property } from '../types.ts';
 import { Translations, getAllCountriesList, Language } from '../i18n/translations.ts';
@@ -43,7 +45,25 @@ import {
   LISTING_FEE_TIERS,
   getListingPublicationFee,
   convertXafToCurrency,
+  getCountryIsoCode,
+  computeSoftpayAmount,
 } from '../data/listingFees.ts';
+import {
+  PendingSasPayDraft,
+  SasPayCountryOption,
+  FALLBACK_PAYIN_OPTIONS,
+  generateUuid,
+  savePendingPaymentDraft,
+  loadPendingPaymentDraft,
+  clearPendingPaymentDraft,
+  sanitizePropertyForPersistence,
+  fetchSasPayPayinOptions,
+  createSasPayCheckout,
+  initiateSasPaySoftpay,
+  confirmSasPayOtp,
+  fetchSasPayStatus,
+  cancelSasPayCheckout,
+} from '../utils/saspayClient.ts';
 
 interface ListPropertyModalProps {
   isOpen: boolean;
@@ -51,6 +71,9 @@ interface ListPropertyModalProps {
   onAddProperty?: (newProp: Property) => void;
   lang: Language;
   t: Translations['modals']['listProperty'];
+  restoredDraft?: PendingSasPayDraft | null;
+  restoredStep?: 'checkout' | 'success';
+  onClearRestoredDraft?: () => void;
 }
 
 type ModalStep = 'details' | 'payment' | 'checkout' | 'success';
@@ -61,6 +84,9 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
   onAddProperty,
   lang,
   t,
+  restoredDraft,
+  restoredStep,
+  onClearRestoredDraft,
 }) => {
   const { user } = useAuth();
 
@@ -92,6 +118,19 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
 
   // SasPay Payment States
   const [showPricingTable, setShowPricingTable] = useState(false);
+  const [paymentMode, setPaymentMode] = useState<'softpay' | 'checkout'>('softpay');
+  const [payinOptions, setPayinOptions] = useState<SasPayCountryOption[]>(FALLBACK_PAYIN_OPTIONS);
+  const [softpayCountryCode, setSoftpayCountryCode] = useState<string>('CG');
+  const [softpayNetworkCode, setSoftpayNetworkCode] = useState<string>('mtn_cg');
+  const [softpayPhone, setSoftpayPhone] = useState<string>('');
+  const [softpayOtp, setSoftpayOtp] = useState<string>('');
+  const [isSubmittingOtp, setIsSubmittingOtp] = useState(false);
+  const [otpFeedback, setOtpFeedback] = useState<string | null>(null);
+  const [checkoutKind, setCheckoutKind] = useState<'checkout' | 'softpay'>('checkout');
+  const [softpayMessage, setSoftpayMessage] = useState<string>('');
+  const [softpayNetworkName, setSoftpayNetworkName] = useState<string>('');
+  const [savedDraftBanner, setSavedDraftBanner] = useState<PendingSasPayDraft | null>(null);
+
   const [isCreatingCheckout, setIsCreatingCheckout] = useState(false);
   const [checkoutSession, setCheckoutSession] = useState<{
     id: string;
@@ -102,34 +141,136 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
   } | null>(null);
   const [isCheckingPaymentStatus, setIsCheckingPaymentStatus] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [checkoutTerminalError, setCheckoutTerminalError] = useState<string | null>(null);
   const [completedProperty, setCompletedProperty] = useState<Property | null>(null);
+  const [pendingDraftProperty, setPendingDraftProperty] = useState<Property | null>(null);
 
   const filePhotoInputRef = useRef<HTMLInputElement>(null);
   const fileVideoInputRef = useRef<HTMLInputElement>(null);
   const statusPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isStatusInFlightRef = useRef(false);
+  const completedSessionRef = useRef<string | null>(null);
+  const idempotencyKeyRef = useRef<string>(generateUuid());
 
-  // Pre-fill user data
+  const stopPollingPaymentStatus = () => {
+    if (statusPollTimerRef.current) {
+      clearInterval(statusPollTimerRef.current);
+      statusPollTimerRef.current = null;
+    }
+  };
+
+  // Pre-fill user data & check unfinished draft
   useEffect(() => {
     if (user) {
       if (user.displayName && !name) setName(user.displayName);
       if (user.email && !email) setEmail(user.email);
     }
-  }, [user, isOpen]);
+    if (isOpen && !restoredDraft) {
+      const existingDraft = loadPendingPaymentDraft();
+      setSavedDraftBanner(existingDraft);
+    } else if (!isOpen) {
+      setSavedDraftBanner(null);
+    }
+  }, [user, isOpen, restoredDraft]);
 
-  // Clean up polling timer on unmount
+  // Load live Mobile Money operators & countries from SasPay when modal opens
   useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    fetchSasPayPayinOptions().then((opts) => {
+      if (!active || !opts || opts.length === 0) return;
+      setPayinOptions(opts);
+      setSoftpayCountryCode((prevCode) => {
+        const matched = opts.find((c) => c.countryCode === prevCode);
+        const chosen = matched || opts[0];
+        if (chosen && chosen.networks.length > 0) {
+          setSoftpayNetworkCode((prevNet) =>
+            chosen.networks.some((n) => n.code === prevNet) ? prevNet : chosen.networks[0].code
+          );
+        }
+        return chosen.countryCode;
+      });
+    });
     return () => {
-      if (statusPollTimerRef.current) {
-        clearInterval(statusPollTimerRef.current);
+      active = false;
+    };
+  }, [isOpen]);
+
+  // Restore draft when returning from SasPay checkout redirect
+  useEffect(() => {
+    if (!isOpen || !restoredDraft) return;
+    if (restoredStep === 'success') {
+      stopPollingPaymentStatus();
+      setCompletedProperty(restoredDraft.property);
+      setCheckoutTerminalError(null);
+      setPaymentError(null);
+      setStep('success');
+    } else if (restoredStep === 'checkout') {
+      const kind = restoredDraft.kind || 'checkout';
+      setCheckoutKind(kind);
+      setSoftpayNetworkName(restoredDraft.networkName || '');
+      setPendingDraftProperty(restoredDraft.property);
+      setCheckoutSession({
+        id: restoredDraft.sessionId,
+        checkout_url: restoredDraft.checkoutUrl,
+        slug: restoredDraft.slug,
+        amount: restoredDraft.amount,
+        currency: restoredDraft.currency,
+      });
+      setCheckoutTerminalError(null);
+      setPaymentError(null);
+      setStep('checkout');
+      startPollingPaymentStatus(restoredDraft.sessionId, restoredDraft.property, kind);
+    }
+  }, [isOpen, restoredDraft, restoredStep]);
+
+  // Stop polling when modal closes or unmounts
+  useEffect(() => {
+    if (!isOpen) {
+      stopPollingPaymentStatus();
+    }
+    return () => {
+      stopPollingPaymentStatus();
+    };
+  }, [isOpen]);
+
+  // When user returns to this browser tab from SasPay hosted checkout, immediately re-check status
+  useEffect(() => {
+    if (!isOpen || step !== 'checkout' || !checkoutSession?.id || checkoutTerminalError) {
+      return;
+    }
+
+    const triggerImmediateCheck = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPaymentStatus(checkoutSession.id, pendingDraftProperty || undefined, checkoutKind);
       }
     };
-  }, []);
 
-  // When country changes, automatically adapt default currency
+    window.addEventListener('focus', triggerImmediateCheck);
+    document.addEventListener('visibilitychange', triggerImmediateCheck);
+
+    return () => {
+      window.removeEventListener('focus', triggerImmediateCheck);
+      document.removeEventListener('visibilitychange', triggerImmediateCheck);
+    };
+  }, [isOpen, step, checkoutSession?.id, checkoutTerminalError, pendingDraftProperty, checkoutKind]);
+
+  // When country changes, automatically adapt default currency & Mobile Money country if active
   const handleCountryChange = (selectedCountry: string) => {
     setCountry(selectedCountry);
     const suggestedCurrency = getDefaultCurrencyForCountry(selectedCountry);
     setCurrency(suggestedCurrency);
+
+    const iso = getCountryIsoCode(selectedCountry);
+    if (iso) {
+      const matched = payinOptions.find((c) => c.countryCode === iso);
+      if (matched) {
+        setSoftpayCountryCode(matched.countryCode);
+        if (matched.networks[0]) {
+          setSoftpayNetworkCode(matched.networks[0].code);
+        }
+      }
+    }
   };
 
   if (!isOpen) return null;
@@ -138,6 +279,17 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
   const isLand = propertyType === 'Land / Plot' || propertyType === 'Terrain / Parcelle';
   const currentCurrency = getCurrency(currency);
   const currentFee = getListingPublicationFee(propertyType, currency);
+
+  const selectedSoftpayCountry =
+    payinOptions.find((c) => c.countryCode === softpayCountryCode) || payinOptions[0];
+  const selectedSoftpayNetwork =
+    selectedSoftpayCountry?.networks.find((n) => n.code === softpayNetworkCode) ||
+    selectedSoftpayCountry?.networks[0];
+  const softpayFee = computeSoftpayAmount(
+    currentFee.amountXaf,
+    selectedSoftpayCountry?.currency || 'XAF',
+    selectedSoftpayNetwork?.minAmount || 0
+  );
 
   // Process selected or dropped photo files
   const processPhotoFiles = async (fileList: FileList | File[]) => {
@@ -152,7 +304,7 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
           file.type.startsWith('image/') ||
           /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i.test(file.name);
         if (isImage) {
-          const compressed = await compressImage(file, 1400, 1050, 0.8);
+          const compressed = await compressImage(file, 1000, 750, 0.72);
           if (compressed && (compressed.startsWith('data:image/') || compressed.startsWith('http')) && compressed.length > 50) {
             newImages.push(compressed);
           }
@@ -304,69 +456,91 @@ export const ListPropertyModal: React.FC<ListPropertyModalProps> = ({
     if (!address.trim() || !city.trim() || !targetPrice.trim() || !name.trim() || !email.trim()) {
       return;
     }
+    if (!softpayPhone && phone.trim()) {
+      setSoftpayPhone(phone.trim());
+    }
+    const iso = getCountryIsoCode(country);
+    if (iso) {
+      const matched = payinOptions.find((c) => c.countryCode === iso);
+      if (matched) {
+        setSoftpayCountryCode(matched.countryCode);
+        if (matched.networks[0]) {
+          setSoftpayNetworkCode(matched.networks[0].code);
+        }
+      }
+    }
+    setPaymentError(null);
+    setOtpFeedback(null);
     setStep('payment');
   };
 
-const SASPAY_LIVE_API_KEY = 'sk_live_yPRAneq68CjDbvri30C4uJe3TBKo5C7vyCbh1oM826o';
+  const handleResumeSavedDraft = () => {
+    if (!savedDraftBanner) return;
+    const kind = savedDraftBanner.kind || 'checkout';
+    setCheckoutKind(kind);
+    setSoftpayNetworkName(savedDraftBanner.networkName || '');
+    setPendingDraftProperty(savedDraftBanner.property);
+    setCheckoutSession({
+      id: savedDraftBanner.sessionId,
+      checkout_url: savedDraftBanner.checkoutUrl,
+      slug: savedDraftBanner.slug,
+      amount: savedDraftBanner.amount,
+      currency: savedDraftBanner.currency,
+    });
+    setSavedDraftBanner(null);
+    setCheckoutTerminalError(null);
+    setPaymentError(null);
+    setStep('checkout');
+    startPollingPaymentStatus(savedDraftBanner.sessionId, savedDraftBanner.property, kind);
+  };
 
-function resolveCountryCode(countryInput?: string): string | undefined {
-  if (!countryInput) return undefined;
-  const clean = String(countryInput).trim();
-  if (/^[A-Za-z]{2}$/.test(clean)) return clean.toUpperCase();
-  const lower = clean.toLowerCase();
-  if (lower.includes('france')) return 'FR';
-  if (lower.includes('cameroun') || lower.includes('cameroon')) return 'CM';
-  if (lower.includes('ivoire') || lower.includes('ivory')) return 'CI';
-  if (lower.includes('sénégal') || lower.includes('senegal')) return 'SN';
-  if (lower.includes('gabon')) return 'GA';
-  if (lower.includes('bénin') || lower.includes('benin')) return 'BJ';
-  if (lower.includes('togo')) return 'TG';
-  if (lower.includes('mali')) return 'ML';
-  if (lower.includes('burkina')) return 'BF';
-  if (
-    lower.includes('congo') &&
-    (lower.includes('rdc') || lower.includes('démocratique') || lower.includes('kinshasa'))
-  )
-    return 'CD';
-  if (lower.includes('congo')) return 'CG';
-  if (lower.includes('guinée') || lower.includes('guinea')) return 'GN';
-  if (lower.includes('maroc') || lower.includes('morocco')) return 'MA';
-  if (lower.includes('algérie') || lower.includes('algeria')) return 'DZ';
-  if (lower.includes('tunisie') || lower.includes('tunisia')) return 'TN';
-  if (lower.includes('états-unis') || lower.includes('united states') || lower.includes('usa'))
-    return 'US';
-  if (lower.includes('canada')) return 'CA';
-  if (lower.includes('royaume-uni') || lower.includes('united kingdom')) return 'GB';
-  if (lower.includes('suisse') || lower.includes('switzerland')) return 'CH';
-  if (lower.includes('belgique') || lower.includes('belgium')) return 'BE';
-  if (lower.includes('espagne') || lower.includes('spain')) return 'ES';
-  if (lower.includes('italie') || lower.includes('italy')) return 'IT';
-  if (lower.includes('allemagne') || lower.includes('germany')) return 'DE';
-  if (lower.includes('émirats') || lower.includes('emirates') || lower.includes('dubai'))
-    return 'AE';
-  if (lower.includes('afrique du sud') || lower.includes('south africa')) return 'ZA';
-  if (lower.includes('nigeria') || lower.includes('nigéria')) return 'NG';
-  return undefined;
-}
+  // Step 2 Action A: Direct Mobile Money Softpay push / operator link
+  const handleInitiateSoftpay = async () => {
+    if (!selectedSoftpayCountry || !selectedSoftpayNetwork) return;
+    const cleanPhone = (softpayPhone || phone).trim();
+    if (!cleanPhone || cleanPhone.replace(/\D/g, '').length < 6) {
+      setPaymentError(
+        lang === 'fr'
+          ? 'Veuillez saisir un numéro de téléphone Mobile Money valide (avec indicatif ou numéro local).'
+          : 'Please enter a valid Mobile Money phone number.'
+      );
+      return;
+    }
+    if (selectedSoftpayNetwork.otpRequired && !softpayOtp.trim()) {
+      setPaymentError(
+        lang === 'fr'
+          ? `Un code OTP préalable est requis pour ${selectedSoftpayNetwork.name}. ${selectedSoftpayNetwork.otpInstructions || ''}`
+          : `An OTP code is required for ${selectedSoftpayNetwork.name}. ${selectedSoftpayNetwork.otpInstructions || ''}`
+      );
+      return;
+    }
 
-  // Step 2 Action: Create checkout session on SasPay REST API
-  const handleInitiateSasPay = async () => {
     setIsCreatingCheckout(true);
     setPaymentError(null);
+    setOtpFeedback(null);
+    setCheckoutTerminalError(null);
 
-    const executeCheckoutRequest = async () => {
+    try {
       const advertiserEmail = email.trim() || user?.email || 'contact@homeluxe.com';
       const advertiserName = name.trim() || user?.displayName || 'Annonceur Homeluxe';
-      const advertiserPhone = phone.trim() || '';
+      const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-      const reqBodyObj = {
-        amount: currentFee.saspayAmountString,
-        currency: currentFee.currency,
+      const returnUrl =
+        typeof window !== 'undefined' && window.location.origin.startsWith('http')
+          ? `${window.location.origin}/?saspay_return=1&draft=${encodeURIComponent(draftId)}&lang=${lang}`
+          : undefined;
+
+      const reqPayload: Record<string, any> = {
+        amount: softpayFee.amountString,
+        currency: softpayFee.currency,
+        country: selectedSoftpayCountry.countryCode,
+        network: selectedSoftpayNetwork.code,
         description: `Publication annonce Homeluxe - ${currentFee.tier.nameFr}`,
-        country: country,
         customer_email: advertiserEmail,
         customer_name: advertiserName,
-        customer_phone: advertiserPhone,
+        customer_phone: cleanPhone,
+        ...(softpayOtp.trim() ? { otp: softpayOtp.trim() } : {}),
+        ...(returnUrl ? { return_url: returnUrl } : {}),
         metadata: {
           platform: 'homeluxe',
           propertyType,
@@ -374,123 +548,138 @@ function resolveCountryCode(countryInput?: string): string | undefined {
           city: city.trim(),
           userUid: user?.uid || 'guest',
           baseFeeXaf: currentFee.amountXaf,
+          draftId,
         },
       };
-      const reqBody = JSON.stringify(reqBodyObj);
 
-      // Tier 1: Try local serverless routes first
-      const localEndpoints = [
-        '/api/saspay/create-checkout',
-        '/api/payment/create-listing-order',
-        '/api/publications/submit',
-      ];
+      const tx = await initiateSasPaySoftpay(reqPayload, idempotencyKeyRef.current);
+      idempotencyKeyRef.current = generateUuid();
 
-      for (const endpoint of localEndpoints) {
-        try {
-          const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-            },
-            credentials: 'omit',
-            body: reqBody,
-          });
+      const draftProperty = sanitizePropertyForPersistence(buildPropertyObject(tx.id));
+      draftProperty.paymentAmount = softpayFee.formatted;
+      setPendingDraftProperty(draftProperty);
 
-          if (!response.ok) {
-            console.warn(`Local endpoint ${endpoint} returned status ${response.status}`);
-            continue;
-          }
-
-          const text = await response.text();
-          let resData: any = null;
-          try {
-            resData = JSON.parse(text);
-          } catch (_) {}
-
-          if (resData?.success && resData?.data?.checkout_url) {
-            return resData.data;
-          }
-        } catch (fetchErr) {
-          console.warn(`Local endpoint ${endpoint} failed with network error:`, fetchErr);
-        }
+      const upperStatus = String(tx.status || '').toUpperCase();
+      if (upperStatus === 'PAID' || upperStatus === 'SUCCESS' || upperStatus === 'COMPLETED') {
+        await handlePaymentCompleted(tx.id, draftProperty);
+        return;
       }
 
-      // Tier 2: Ultra-resilient Direct Gateway Call to SasPay REST API
-      // If local serverless endpoints fail or get blocked by adblockers, connect directly
-      console.log('Connecting directly to SasPay payment gateway...');
-      try {
-        const isoCountry = resolveCountryCode(country);
-        const directPayload: Record<string, any> = {
-          amount: currentFee.saspayAmountString,
-          currency: currentFee.currency,
-          description: `Publication annonce Homeluxe - ${currentFee.tier.nameFr}`,
-          customer_email: advertiserEmail,
-          customer_name: advertiserName,
-          customer_phone: advertiserPhone,
-          metadata: {
-            platform: 'homeluxe',
-            propertyType,
-            address: address.trim(),
-            city: city.trim(),
-            userUid: user?.uid || 'guest',
-            baseFeeXaf: currentFee.amountXaf,
-          },
-        };
-        if (isoCountry) directPayload.country = isoCountry;
+      savePendingPaymentDraft({
+        draftId,
+        kind: 'softpay',
+        sessionId: tx.id,
+        checkoutUrl: tx.checkout_url || '',
+        amount: softpayFee.amountString,
+        currency: softpayFee.currency,
+        networkName: selectedSoftpayNetwork.name,
+        property: draftProperty,
+        createdAt: Date.now(),
+      });
 
-        const directResp = await fetch('https://api.saspay.me/api/v1/checkout-sessions/', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${SASPAY_LIVE_API_KEY}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          credentials: 'omit',
-          body: JSON.stringify(directPayload),
-        });
+      setCheckoutKind('softpay');
+      setSoftpayNetworkName(selectedSoftpayNetwork.name);
+      setSoftpayMessage(tx.message || '');
+      setSoftpayOtp('');
+      setCheckoutSession({
+        id: tx.id,
+        checkout_url: tx.checkout_url || '',
+        amount: softpayFee.amountString,
+        currency: softpayFee.currency,
+      });
+      setStep('checkout');
+      startPollingPaymentStatus(tx.id, draftProperty, 'softpay');
+    } catch (err: any) {
+      console.error('SasPay Softpay initiation error:', err);
+      const rawMsg = String(err?.message || '');
+      setPaymentError(
+        rawMsg.trim() && !rawMsg.includes('[object Object]')
+          ? rawMsg
+          : lang === 'fr'
+          ? 'Impossible d’initier le paiement Mobile Money. Vérifiez le numéro saisi et réessayez.'
+          : 'Unable to start Mobile Money payment. Please check your phone number and try again.'
+      );
+    } finally {
+      setIsCreatingCheckout(false);
+    }
+  };
 
-        const directText = await directResp.text();
-        let directData: any = null;
-        try {
-          directData = JSON.parse(directText);
-        } catch (_) {}
-
-        if (directData?.success && directData?.data?.checkout_url) {
-          return directData.data;
-        }
-
-        if (directData?.error || directData?.message) {
-          const errDetail =
-            typeof directData.error === 'string'
-              ? directData.error
-              : directData.message || JSON.stringify(directData.error);
-          throw new Error(errDetail);
-        }
-      } catch (directErr: any) {
-        console.error('Direct SasPay API call error:', directErr);
-        throw directErr;
-      }
-
-      throw new Error('Impossible de contacter le guichet de paiement SasPay.');
-    };
+  // Step 2 Action B: Create hosted checkout session via server-side SasPay API proxy
+  const handleInitiateSasPay = async () => {
+    setIsCreatingCheckout(true);
+    setPaymentError(null);
+    setOtpFeedback(null);
+    setCheckoutTerminalError(null);
 
     try {
-      const session = await executeCheckoutRequest();
+      const advertiserEmail = email.trim() || user?.email || 'contact@homeluxe.com';
+      const advertiserName = name.trim() || user?.displayName || 'Annonceur Homeluxe';
+      const advertiserPhone = (softpayPhone || phone).trim() || '';
+      const draftId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      const returnUrl =
+        typeof window !== 'undefined' && window.location.origin.startsWith('http')
+          ? `${window.location.origin}/?saspay_return=1&draft=${encodeURIComponent(draftId)}&lang=${lang}`
+          : undefined;
+
+      const reqPayload: Record<string, any> = {
+        amount: currentFee.saspayAmountString,
+        currency: currentFee.currency,
+        description: `Publication annonce Homeluxe - ${currentFee.tier.nameFr}`,
+        country: country,
+        customer_email: advertiserEmail,
+        customer_name: advertiserName,
+        customer_phone: advertiserPhone,
+        ...(returnUrl ? { return_url: returnUrl } : {}),
+        metadata: {
+          platform: 'homeluxe',
+          propertyType,
+          address: address.trim(),
+          city: city.trim(),
+          userUid: user?.uid || 'guest',
+          baseFeeXaf: currentFee.amountXaf,
+          draftId,
+        },
+      };
+
+      const session = await createSasPayCheckout(reqPayload, idempotencyKeyRef.current);
+      // Prepare a fresh idempotency key for the next distinct checkout attempt
+      idempotencyKeyRef.current = generateUuid();
+
+      const draftProperty = sanitizePropertyForPersistence(buildPropertyObject(session.id));
+      setPendingDraftProperty(draftProperty);
+
+      savePendingPaymentDraft({
+        draftId,
+        kind: 'checkout',
+        sessionId: session.id,
+        checkoutUrl: session.checkout_url,
+        slug: session.slug,
+        amount: session.amount || currentFee.saspayAmountString,
+        currency: session.currency || currentFee.currency,
+        property: draftProperty,
+        createdAt: Date.now(),
+      });
+
+      setCheckoutKind('checkout');
+      setSoftpayNetworkName('');
+      setSoftpayMessage('');
       setCheckoutSession(session);
       setStep('checkout');
-
-      // Start automatic polling for status
-      startPollingPaymentStatus(session.id);
+      startPollingPaymentStatus(session.id, draftProperty, 'checkout');
     } catch (err: any) {
       console.error('SasPay Checkout creation error:', err);
       let friendlyMessage =
-        'Impossible d’initialiser le paiement SasPay. Veuillez vérifier votre connexion ou réessayer.';
+        lang === 'fr'
+          ? 'Impossible d’initialiser le paiement SasPay. Veuillez réessayer.'
+          : 'Unable to initialize SasPay payment. Please try again.';
 
       const rawMsg = String(err?.message || '');
       if (rawMsg.toLowerCase().includes('failed to fetch') || rawMsg.toLowerCase().includes('network')) {
         friendlyMessage =
-          'Connexion au serveur de paiement interrompue. Veuillez vérifier votre accès Internet et cliquer sur "Réessayer".';
+          lang === 'fr'
+            ? 'Connexion au serveur de paiement interrompue. Veuillez vérifier votre accès Internet et réessayer.'
+            : 'Connection to the payment server was interrupted. Please check your internet connection and try again.';
       } else if (rawMsg.trim() && !rawMsg.includes('[object Object]')) {
         friendlyMessage = rawMsg;
       }
@@ -501,67 +690,119 @@ function resolveCountryCode(countryInput?: string): string | undefined {
     }
   };
 
-  // Check payment status on SasPay
-  const checkPaymentStatus = async (sessionId: string) => {
+  // Post-push OTP confirmation for Mobile Money networks requiring SMS OTP
+  const handleConfirmSoftpayOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!checkoutSession?.id || !softpayOtp.trim()) return;
+    setIsSubmittingOtp(true);
+    setOtpFeedback(null);
+    try {
+      const result = await confirmSasPayOtp(checkoutSession.id, softpayOtp.trim());
+      if (result.state === 'paid') {
+        await handlePaymentCompleted(checkoutSession.id, pendingDraftProperty || undefined);
+        return;
+      }
+      if (result.state === 'error') {
+        setOtpFeedback(
+          result.error ||
+            (lang === 'fr' ? 'Code OTP invalide ou expiré.' : 'Invalid or expired OTP code.')
+        );
+      } else {
+        setSoftpayOtp('');
+        setOtpFeedback(
+          lang === 'fr'
+            ? 'Code OTP transmis. Vérification du paiement en cours...'
+            : 'OTP submitted. Verifying payment status...'
+        );
+        void checkPaymentStatus(checkoutSession.id, pendingDraftProperty || undefined, 'softpay');
+      }
+    } finally {
+      setIsSubmittingOtp(false);
+    }
+  };
+
+  // Check payment status on SasPay via server proxy
+  const checkPaymentStatus = async (
+    sessionId: string,
+    overrideProperty?: Property,
+    kindOverride?: 'checkout' | 'softpay'
+  ): Promise<boolean> => {
+    if (isStatusInFlightRef.current || completedSessionRef.current === sessionId) {
+      return false;
+    }
+
+    const effectiveKind = kindOverride || checkoutKind;
+    isStatusInFlightRef.current = true;
     setIsCheckingPaymentStatus(true);
     try {
-      let data: any = null;
+      const result = await fetchSasPayStatus(sessionId, effectiveKind);
 
-      // Tier 1: Try local endpoints
-      try {
-        let res = await fetch(`/api/saspay/check-status/${sessionId}`, { credentials: 'omit' });
-        if (res.ok) data = await res.json();
-      } catch (_) {}
-
-      // Tier 2: Direct SasPay API
-      if (!data?.success) {
-        try {
-          const directRes = await fetch(
-            `https://api.saspay.me/api/v1/checkout-sessions/${sessionId}/status/`,
-            {
-              headers: {
-                Authorization: `Bearer ${SASPAY_LIVE_API_KEY}`,
-                Accept: 'application/json',
-              },
-              credentials: 'omit',
-            }
-          );
-          if (directRes.ok) data = await directRes.json();
-        } catch (_) {}
-      }
-
-      if (data?.success && (data.data?.status === 'PAID' || data.data?.status === 'SUCCESS')) {
-        await handlePaymentCompleted(sessionId);
+      if (result.state === 'paid') {
+        await handlePaymentCompleted(sessionId, overrideProperty);
         return true;
       }
+
+      if (result.state === 'expired' || result.state === 'cancelled' || result.state === 'failed') {
+        stopPollingPaymentStatus();
+        clearPendingPaymentDraft();
+        const reason =
+          result.state === 'expired'
+            ? lang === 'fr'
+              ? 'La session de paiement a expiré. Veuillez générer une nouvelle demande.'
+              : 'The payment session has expired. Please start a new payment.'
+            : result.state === 'cancelled'
+            ? lang === 'fr'
+              ? 'La session de paiement a été annulée. Vous pouvez relancer un nouveau paiement.'
+              : 'The payment session was cancelled. You can start a new payment.'
+            : lang === 'fr'
+            ? 'Le paiement a échoué ou a été refusé par l’opérateur. Veuillez réessayer.'
+            : 'The payment failed or was declined by the provider. Please try again.';
+        setCheckoutTerminalError(reason);
+        return true;
+      }
+
       return false;
     } catch (err) {
       console.warn('SasPay status poll exception:', err);
       return false;
     } finally {
+      isStatusInFlightRef.current = false;
       setIsCheckingPaymentStatus(false);
     }
   };
 
   // Periodic polling
-  const startPollingPaymentStatus = (sessionId: string) => {
-    if (statusPollTimerRef.current) clearInterval(statusPollTimerRef.current);
+  const startPollingPaymentStatus = (
+    sessionId: string,
+    overrideProperty?: Property,
+    kindOverride?: 'checkout' | 'softpay'
+  ) => {
+    stopPollingPaymentStatus();
 
     statusPollTimerRef.current = setInterval(async () => {
-      const isPaid = await checkPaymentStatus(sessionId);
-      if (isPaid && statusPollTimerRef.current) {
-        clearInterval(statusPollTimerRef.current);
+      const done = await checkPaymentStatus(sessionId, overrideProperty, kindOverride);
+      if (done) {
+        stopPollingPaymentStatus();
       }
     }, 3500);
   };
 
   // Complete payment and persist listing to Firestore
-  const handlePaymentCompleted = async (paymentRef: string) => {
-    if (statusPollTimerRef.current) {
-      clearInterval(statusPollTimerRef.current);
+  const handlePaymentCompleted = async (paymentRef: string, overrideProperty?: Property) => {
+    if (completedSessionRef.current === paymentRef) {
+      return;
     }
+    completedSessionRef.current = paymentRef;
+    stopPollingPaymentStatus();
+    clearPendingPaymentDraft();
 
-    const newProp = buildPropertyObject(paymentRef);
+    const baseProp = overrideProperty || pendingDraftProperty || buildPropertyObject(paymentRef);
+    const newProp: Property = sanitizePropertyForPersistence({
+      ...baseProp,
+      paymentStatus: 'PAID',
+      paymentReference: paymentRef,
+      paidAt: new Date().toISOString(),
+    });
 
     // Persist to Firestore
     try {
@@ -575,6 +816,7 @@ function resolveCountryCode(countryInput?: string): string | undefined {
     }
 
     setCompletedProperty(newProp);
+    setCheckoutTerminalError(null);
     setStep('success');
   };
 
@@ -583,17 +825,33 @@ function resolveCountryCode(countryInput?: string): string | undefined {
     await handlePaymentCompleted(`saspay-test-${Date.now()}`);
   };
 
-  const handleReset = () => {
-    if (statusPollTimerRef.current) {
-      clearInterval(statusPollTimerRef.current);
+  const handleCancelCheckoutAndBack = async () => {
+    stopPollingPaymentStatus();
+    if (checkoutSession?.id && checkoutKind === 'checkout') {
+      void cancelSasPayCheckout(checkoutSession.id);
     }
+    clearPendingPaymentDraft();
+    setCheckoutSession(null);
+    setCheckoutTerminalError(null);
+    setPaymentError(null);
+    setOtpFeedback(null);
+    setStep('payment');
+  };
+
+  const handleReset = () => {
+    stopPollingPaymentStatus();
     setStep('details');
     setPhotos([]);
     setVideoUrl('');
     setPhotoUrlInput('');
     setCheckoutSession(null);
+    setPendingDraftProperty(null);
     setCompletedProperty(null);
     setPaymentError(null);
+    setOtpFeedback(null);
+    setCheckoutTerminalError(null);
+    completedSessionRef.current = null;
+    onClearRestoredDraft?.();
     onClose();
   };
 
@@ -632,13 +890,54 @@ function resolveCountryCode(countryInput?: string): string | undefined {
               {step === 'details'
                 ? t.subtitle
                 : step === 'payment'
-                ? 'Confirmez les frais de publication pour activer votre annonce sur le réseau Homeluxe.'
+                ? 'Confirmez les frais de publication et choisissez votre moyen de paiement.'
                 : step === 'checkout'
-                ? 'Paiement en cours via Mobile Money ou Carte Bancaire.'
+                ? checkoutKind === 'softpay'
+                  ? 'Validation directe Mobile Money en cours sur votre téléphone.'
+                  : 'Finalisez le règlement via la page sécurisée SasPay (aucun compte requis).'
                 : 'Votre bien est en ligne et accessible mondialement.'}
             </p>
           </div>
         </div>
+
+        {/* Resume unfinished SasPay payment draft banner */}
+        {savedDraftBanner && (step === 'details' || step === 'payment') && (
+          <div className="mb-4 p-3.5 bg-amber-50 border border-amber-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs animate-in fade-in">
+            <div className="flex items-start gap-2 text-amber-900">
+              <Info className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+              <div>
+                <p className="font-bold">
+                  {lang === 'fr'
+                    ? 'Paiement en attente détecté'
+                    : 'Pending payment detected'}
+                </p>
+                <p className="text-[11px] text-amber-800">
+                  {savedDraftBanner.property?.address || 'Annonce'} —{' '}
+                  {savedDraftBanner.amount} {savedDraftBanner.currency}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleResumeSavedDraft}
+                className="px-3 py-1.5 bg-[#082653] hover:bg-[#16477F] text-white font-bold rounded-lg text-[11px] cursor-pointer"
+              >
+                {lang === 'fr' ? 'Reprendre / Vérifier' : 'Resume / Check'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearPendingPaymentDraft();
+                  setSavedDraftBanner(null);
+                }}
+                className="px-2.5 py-1.5 bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 rounded-lg text-[11px] font-medium cursor-pointer"
+              >
+                {lang === 'fr' ? 'Ignorer' : 'Dismiss'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* -------------------------------------------------------- */}
         {/* STEP 4: SUCCESS RECEIPT */}
@@ -698,10 +997,10 @@ function resolveCountryCode(countryInput?: string): string | undefined {
         )}
 
         {/* -------------------------------------------------------- */}
-        {/* STEP 2: PAYMENT OVERVIEW & TARIFF VERIFICATION */}
+        {/* STEP 2: PAYMENT OVERVIEW & DIRECT MOBILE MONEY / CHECKOUT */}
         {/* -------------------------------------------------------- */}
         {step === 'payment' && (
-          <div className="space-y-5 animate-in fade-in">
+          <div className="space-y-4 animate-in fade-in">
             {/* Property Summary Pill */}
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-3">
               <div className="flex items-center gap-3">
@@ -737,9 +1036,9 @@ function resolveCountryCode(countryInput?: string): string | undefined {
                     Frais de publication pour annonceur
                   </span>
                   <h4 className="text-2xl font-black tracking-tight text-white mt-1">
-                    {currentFee.formatted}
+                    {paymentMode === 'softpay' ? softpayFee.formatted : currentFee.formatted}
                   </h4>
-                  {currentCurrency.code !== 'XAF' && (
+                  {(paymentMode === 'softpay' ? softpayFee.currency !== 'XAF' : currentCurrency.code !== 'XAF') && (
                     <p className="text-xs text-slate-300 font-medium mt-0.5">
                       Tarif de base officiel : <strong>{currentFee.amountXaf.toLocaleString('fr-FR')} XAF</strong>
                     </p>
@@ -752,21 +1051,156 @@ function resolveCountryCode(countryInput?: string): string | undefined {
                 </div>
               </div>
 
-              <p className="text-xs text-slate-300 leading-relaxed relative z-10 border-t border-white/10 pt-2.5">
-                {currentFee.tier.descriptionFr}
-              </p>
-
               {/* Supported payment methods badges */}
-              <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-2 text-[11px] text-slate-200">
+              <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-200">
                 <span className="font-semibold text-amber-300">Moyens acceptés :</span>
                 <span className="bg-white/15 px-2 py-0.5 rounded font-medium">MTN MoMo</span>
                 <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Orange Money</span>
-                <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Moov Money</span>
                 <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Wave</span>
                 <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Airtel Money</span>
-                <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Carte Visa / Mastercard</span>
+                <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Moov / M-Pesa</span>
+                <span className="bg-white/15 px-2 py-0.5 rounded font-medium">Crypto (USDC / USDT)</span>
               </div>
             </div>
+
+            {/* Payment Mode Tabs: Direct Mobile Money vs Hosted Page */}
+            <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentMode('softpay');
+                  setPaymentError(null);
+                }}
+                className={`py-2.5 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  paymentMode === 'softpay'
+                    ? 'bg-[#082653] text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Smartphone className="w-4 h-4" />
+                <span>{lang === 'fr' ? 'Mobile Money Direct' : 'Direct Mobile Money'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPaymentMode('checkout');
+                  setPaymentError(null);
+                }}
+                className={`py-2.5 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  paymentMode === 'checkout'
+                    ? 'bg-[#082653] text-white shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>{lang === 'fr' ? 'Page SasPay / Crypto' : 'SasPay Page / Crypto'}</span>
+              </button>
+            </div>
+
+            {/* Mode A: Direct Mobile Money (Softpay) */}
+            {paymentMode === 'softpay' ? (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {lang === 'fr' ? 'Pays Mobile Money' : 'Mobile Money Country'}
+                    </label>
+                    <select
+                      value={selectedSoftpayCountry?.countryCode || ''}
+                      onChange={(e) => {
+                        const code = e.target.value;
+                        setSoftpayCountryCode(code);
+                        const found = payinOptions.find((c) => c.countryCode === code);
+                        if (found?.networks[0]) {
+                          setSoftpayNetworkCode(found.networks[0].code);
+                        }
+                        setSoftpayOtp('');
+                        setPaymentError(null);
+                      }}
+                      className="w-full p-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-[#082653]"
+                    >
+                      {payinOptions.map((c) => (
+                        <option key={c.countryCode} value={c.countryCode}>
+                          {c.countryName} ({c.currency})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {lang === 'fr' ? 'Opérateur' : 'Provider'}
+                    </label>
+                    <select
+                      value={selectedSoftpayNetwork?.code || ''}
+                      onChange={(e) => {
+                        setSoftpayNetworkCode(e.target.value);
+                        setSoftpayOtp('');
+                        setPaymentError(null);
+                      }}
+                      className="w-full p-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-[#082653]"
+                    >
+                      {(selectedSoftpayCountry?.networks || []).map((n) => (
+                        <option key={n.code} value={n.code}>
+                          {n.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {lang === 'fr' ? 'Numéro Mobile Money (sans espaces)' : 'Mobile Money Phone Number'} *
+                  </label>
+                  <input
+                    type="tel"
+                    placeholder="ex: +242061234567 ou 0701020304"
+                    value={softpayPhone}
+                    onChange={(e) => setSoftpayPhone(e.target.value)}
+                    className="w-full p-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-[#082653]"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-1 block">
+                    {lang === 'fr'
+                      ? 'Vous recevrez directement la demande de confirmation sur votre téléphone (aucune connexion requise).'
+                      : 'You will receive the payment prompt directly on your phone (no login required).'}
+                  </span>
+                </div>
+
+                {selectedSoftpayNetwork?.otpRequired && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg space-y-2">
+                    <p className="text-[11px] font-semibold text-amber-900 flex items-start gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 shrink-0 text-amber-700 mt-0.5" />
+                      <span>
+                        {selectedSoftpayNetwork.otpInstructions ||
+                          'Obtenez un code de paiement OTP auprès de votre opérateur avant de valider.'}
+                      </span>
+                    </p>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder={lang === 'fr' ? 'Entrez le code OTP opérateur' : 'Enter operator OTP code'}
+                      value={softpayOtp}
+                      onChange={(e) => setSoftpayOtp(e.target.value)}
+                      className="w-full p-2 text-xs bg-white border border-amber-300 rounded-lg text-slate-900 font-bold tracking-wider focus:outline-none focus:ring-1 focus:ring-amber-600"
+                    />
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-600 space-y-1.5">
+                <p className="font-semibold text-slate-800">
+                  {lang === 'fr'
+                    ? 'Paiement via le guichet sécurisé SasPay (Mobile Money ou Crypto USDC/USDT)'
+                    : 'Pay via SasPay secure checkout page (Mobile Money or Crypto USDC/USDT)'}
+                </p>
+                <p className="text-[11px] leading-relaxed">
+                  {lang === 'fr'
+                    ? 'Aucune création de compte ni connexion n’est demandée aux annonceurs. Si votre téléphone est bloqué en aperçu intégré, préférez l’onglet Mobile Money Direct ci-dessus.'
+                    : 'No account login is required for advertisers. For instant in-page payment, use the Direct Mobile Money tab.'}
+                </p>
+              </div>
+            )}
 
             {/* Error Message if any */}
             {paymentError && (
@@ -776,18 +1210,20 @@ function resolveCountryCode(countryInput?: string): string | undefined {
                   <div className="space-y-1">
                     <p className="font-semibold text-red-900 leading-snug">{paymentError}</p>
                     <p className="text-[11px] text-red-700 leading-normal">
-                      Conseil : Si vous utilisez une extension de blocage (uBlock, AdBlock, Kaspersky), désactivez-la temporairement sur cette page pour autoriser le guichet SasPay, ou publiez directement via le mode test ci-dessous.
+                      {lang === 'fr'
+                        ? 'Astuce : Vérifiez le numéro saisi avec son indicatif pays ou testez la publication instantanée ci-dessous.'
+                        : 'Tip: Check your phone number with country code, or publish immediately using demo mode below.'}
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 pt-1 border-t border-red-200/60">
+                <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-red-200/60">
                   <button
                     type="button"
-                    onClick={handleInitiateSasPay}
+                    onClick={paymentMode === 'softpay' ? handleInitiateSoftpay : handleInitiateSasPay}
                     disabled={isCreatingCheckout}
                     className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-lg shrink-0 cursor-pointer text-[11px] transition-colors shadow-xs"
                   >
-                    Réessayer la connexion
+                    Réessayer
                   </button>
                   <button
                     type="button"
@@ -800,23 +1236,35 @@ function resolveCountryCode(countryInput?: string): string | undefined {
               </div>
             )}
 
-            {/* Actions: Proceed with SasPay OR Demo */}
-            <div className="space-y-2.5 pt-2">
+            {/* Actions: Proceed with Softpay / Checkout OR Demo */}
+            <div className="space-y-2.5 pt-1">
               <button
                 type="button"
-                onClick={handleInitiateSasPay}
+                onClick={paymentMode === 'softpay' ? handleInitiateSoftpay : handleInitiateSasPay}
                 disabled={isCreatingCheckout}
                 className="w-full bg-[#082653] hover:bg-[#16477F] text-white text-xs font-bold py-3.5 px-6 rounded-xl transition-all shadow-md flex items-center justify-center gap-2 cursor-pointer"
               >
                 {isCreatingCheckout ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Génération du lien de paiement SasPay...</span>
+                    <span>
+                      {paymentMode === 'softpay'
+                        ? 'Envoi de la demande Mobile Money...'
+                        : 'Génération du lien de paiement SasPay...'}
+                    </span>
                   </>
                 ) : (
                   <>
-                    <CreditCard className="w-4 h-4" />
-                    <span>Payer avec SasPay ({currentFee.formatted})</span>
+                    {paymentMode === 'softpay' ? (
+                      <Smartphone className="w-4 h-4" />
+                    ) : (
+                      <CreditCard className="w-4 h-4" />
+                    )}
+                    <span>
+                      {paymentMode === 'softpay'
+                        ? `Payer par Mobile Money (${softpayFee.formatted})`
+                        : `Ouvrir la page SasPay (${currentFee.formatted})`}
+                    </span>
                     <ArrowRight className="w-4 h-4 ml-1" />
                   </>
                 )}
@@ -846,73 +1294,205 @@ function resolveCountryCode(countryInput?: string): string | undefined {
         )}
 
         {/* -------------------------------------------------------- */}
-        {/* STEP 3: LIVE CHECKOUT PAGE & POLLING */}
+        {/* STEP 3: LIVE CHECKOUT / SOFTPAY PUSH & POLLING */}
         {/* -------------------------------------------------------- */}
         {step === 'checkout' && checkoutSession && (
           <div className="space-y-5 animate-in fade-in text-center py-4">
-            <div className="w-14 h-14 rounded-full bg-blue-50 text-[#082653] flex items-center justify-center mx-auto border border-blue-100">
-              <RefreshCw className="w-7 h-7 animate-spin text-[#082653]" />
+            <div
+              className={`w-14 h-14 rounded-full flex items-center justify-center mx-auto border ${
+                checkoutTerminalError
+                  ? 'bg-red-50 text-red-600 border-red-200'
+                  : 'bg-blue-50 text-[#082653] border-blue-100'
+              }`}
+            >
+              {checkoutTerminalError ? (
+                <AlertCircle className="w-7 h-7 text-red-600" />
+              ) : (
+                <RefreshCw className="w-7 h-7 animate-spin text-[#082653]" />
+              )}
             </div>
 
             <div className="space-y-1">
               <h4 className="text-lg font-bold text-slate-900">
-                Paiement en attente de validation
+                {checkoutTerminalError
+                  ? lang === 'fr'
+                    ? 'Session de paiement interrompue'
+                    : 'Payment Session Interrupted'
+                  : lang === 'fr'
+                  ? 'Paiement en attente de validation'
+                  : 'Awaiting Payment Confirmation'}
               </h4>
               <p className="text-xs text-slate-600 max-w-md mx-auto">
-                Veuillez finaliser votre paiement sur la page sécurisée SasPay (Mobile Money ou Carte Bancaire). Dès validation, votre annonce sera mise en ligne automatiquement.
+                {checkoutTerminalError
+                  ? checkoutTerminalError
+                  : checkoutKind === 'softpay' && !checkoutSession.checkout_url
+                  ? softpayMessage ||
+                    (lang === 'fr'
+                      ? `Un message de confirmation a été envoyé sur votre téléphone (${softpayNetworkName || 'Mobile Money'}). Validez avec votre code PIN pour publier votre bien.`
+                      : `A confirmation prompt was sent to your phone (${softpayNetworkName || 'Mobile Money'}). Enter your PIN to publish your listing.`)
+                  : lang === 'fr'
+                  ? 'Finalisez votre règlement sur la page sécurisée (aucun compte SasPay requis). Votre annonce sera publiée automatiquement dès validation.'
+                  : 'Complete your payment on the secure page (no SasPay account required). Your listing will publish automatically once confirmed.'}
               </p>
             </div>
 
-            {/* SasPay Checkout Direct Link */}
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 max-w-md mx-auto">
-              <div className="flex justify-between items-center text-xs">
-                <span className="text-slate-500">Montant à régler :</span>
-                <span className="font-extrabold text-[#082653] text-sm">{currentFee.formatted}</span>
+            {checkoutTerminalError ? (
+              <div className="p-4 bg-red-50 border border-red-200 rounded-xl space-y-3 max-w-md mx-auto">
+                <button
+                  type="button"
+                  onClick={checkoutKind === 'softpay' ? handleInitiateSoftpay : handleInitiateSasPay}
+                  disabled={isCreatingCheckout}
+                  className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-[#082653] hover:bg-[#16477F] text-white font-bold text-xs shadow-md transition-all cursor-pointer"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isCreatingCheckout ? 'animate-spin' : ''}`} />
+                  <span>
+                    {lang === 'fr' ? 'Relancer le paiement' : 'Retry Payment'}
+                  </span>
+                </button>
               </div>
+            ) : (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 max-w-md mx-auto">
+                <div className="flex justify-between items-center text-xs">
+                  <span className="text-slate-500">
+                    {lang === 'fr' ? 'Montant à régler :' : 'Amount due:'}
+                  </span>
+                  <span className="font-extrabold text-[#082653] text-sm">
+                    {checkoutSession.amount && checkoutSession.currency
+                      ? `${checkoutSession.amount} ${checkoutSession.currency}`
+                      : currentFee.formatted}
+                  </span>
+                </div>
 
-              <a
-                href={checkoutSession.checkout_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold text-xs shadow-md transition-all cursor-pointer"
-              >
-                <span>Ouvrir la page de paiement SasPay</span>
-                <ExternalLink className="w-4 h-4" />
-              </a>
-
-              <p className="text-[11px] text-slate-500 italic">
-                Une fois votre paiement effectué sur SasPay, nous détectons automatiquement la confirmation.
-              </p>
-            </div>
-
-            {/* Manual check and Demo completion */}
-            <div className="space-y-2 pt-2 max-w-md mx-auto">
-              <button
-                type="button"
-                onClick={() => checkPaymentStatus(checkoutSession.id)}
-                disabled={isCheckingPaymentStatus}
-                className="w-full bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold py-2.5 px-4 rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2"
-              >
-                {isCheckingPaymentStatus ? (
+                {checkoutSession.checkout_url ? (
                   <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Vérification auprès de SasPay...</span>
+                    <a
+                      href={checkoutSession.checkout_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold text-xs shadow-md transition-all cursor-pointer"
+                    >
+                      <span>
+                        {checkoutKind === 'softpay'
+                          ? lang === 'fr'
+                            ? `Finaliser avec ${softpayNetworkName || 'Mobile Money'}`
+                            : `Complete with ${softpayNetworkName || 'Mobile Money'}`
+                          : lang === 'fr'
+                          ? 'Ouvrir la page de paiement SasPay'
+                          : 'Open SasPay Payment Page'}
+                      </span>
+                      <ExternalLink className="w-4 h-4" />
+                    </a>
+
+                    {typeof window !== 'undefined' && window.self === window.top && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          window.location.assign(checkoutSession.checkout_url);
+                        }}
+                        className="w-full py-2 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors cursor-pointer"
+                      >
+                        {lang === 'fr'
+                          ? 'Payer directement dans cet onglet (retour auto)'
+                          : 'Pay in this tab (auto-return)'}
+                      </button>
+                    )}
                   </>
                 ) : (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    <span>J’ai terminé mon paiement / Vérifier le statut</span>
-                  </>
+                  /* Post-push OTP fallback for Mobile Money SMS OTP networks */
+                  <form onSubmit={handleConfirmSoftpayOtp} className="pt-1 space-y-2 text-left">
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      {lang === 'fr'
+                        ? 'Code OTP reçu par SMS ? (Optionnel selon opérateur)'
+                        : 'Received an SMS OTP code? (If requested by operator)'}
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="Ex: 123456"
+                        value={softpayOtp}
+                        onChange={(e) => setSoftpayOtp(e.target.value)}
+                        className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 font-semibold focus:outline-none focus:ring-1 focus:ring-[#082653]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isSubmittingOtp || !softpayOtp.trim()}
+                        className="px-3.5 py-2 bg-[#082653] hover:bg-[#16477F] disabled:opacity-50 text-white text-xs font-bold rounded-lg cursor-pointer"
+                      >
+                        {isSubmittingOtp ? '...' : lang === 'fr' ? 'Valider OTP' : 'Submit OTP'}
+                      </button>
+                    </div>
+                    {otpFeedback && (
+                      <p className="text-[11px] font-medium text-amber-800">{otpFeedback}</p>
+                    )}
+                  </form>
                 )}
-              </button>
 
-              <button
-                type="button"
-                onClick={handleSimulatePayment}
-                className="w-full py-2 text-xs font-semibold text-amber-700 hover:text-amber-900 cursor-pointer"
-              >
-                Simuler le succès du paiement (Mode Test / Démo)
-              </button>
+                <p className="text-[11px] text-slate-500 italic">
+                  {lang === 'fr'
+                    ? 'Vérification automatique toutes les 3 secondes. Votre annonce s’affichera immédiatement après confirmation.'
+                    : 'Auto-checking every 3 seconds. Your listing will publish immediately once confirmed.'}
+                </p>
+              </div>
+            )}
+
+            {/* Manual check, Cancel, and Demo completion */}
+            <div className="space-y-2 pt-2 max-w-md mx-auto">
+              {!checkoutTerminalError && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    checkPaymentStatus(
+                      checkoutSession.id,
+                      pendingDraftProperty || undefined,
+                      checkoutKind
+                    )
+                  }
+                  disabled={isCheckingPaymentStatus}
+                  className="w-full bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold py-2.5 px-4 rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-2"
+                >
+                  {isCheckingPaymentStatus ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>
+                        {lang === 'fr'
+                          ? 'Vérification auprès de SasPay...'
+                          : 'Checking with SasPay...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      <span>
+                        {lang === 'fr'
+                          ? 'J’ai terminé mon paiement / Vérifier le statut'
+                          : 'I completed payment / Check Status'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              <div className="flex items-center justify-between pt-1">
+                <button
+                  type="button"
+                  onClick={handleCancelCheckoutAndBack}
+                  className="text-xs text-slate-500 hover:text-slate-800 flex items-center gap-1 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>{lang === 'fr' ? 'Annuler / Changer de moyen' : 'Cancel / Change'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleSimulatePayment}
+                  className="text-xs font-semibold text-amber-700 hover:text-amber-900 cursor-pointer"
+                >
+                  {lang === 'fr'
+                    ? 'Mode Test / Démo'
+                    : 'Demo / Test Mode'}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -1106,7 +1686,7 @@ function resolveCountryCode(countryInput?: string): string | undefined {
                       )}
                     </div>
                     <p className="text-[10px] text-slate-500">
-                      Paiement sécurisé par <strong>SasPay</strong> • Mobile Money & Cartes bancaires
+                      Paiement sécurisé par <strong>SasPay</strong> • Mobile Money & Crypto (USDC / USDT)
                     </p>
                   </div>
                 </div>

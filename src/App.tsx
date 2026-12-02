@@ -19,8 +19,15 @@ import { Property, SearchFilters } from './types.ts';
 import { Language, translations } from './i18n/translations.ts';
 import { CheckCircle2 } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext.tsx';
-import { collection, onSnapshot, doc, deleteDoc } from 'firebase/firestore';
+import { collection, onSnapshot, doc, deleteDoc, setDoc } from 'firebase/firestore';
 import { db } from './lib/firebase.ts';
+import {
+  PendingSasPayDraft,
+  loadPendingPaymentDraft,
+  clearPendingPaymentDraft,
+  sanitizePropertyForPersistence,
+  fetchSasPayStatus,
+} from './utils/saspayClient.ts';
 
 const PropertyDetailModal = lazy(() =>
   import('./components/PropertyDetailModal.tsx').then((m) => ({ default: m.PropertyDetailModal }))
@@ -103,6 +110,8 @@ export default function App() {
     );
   });
   const [notification, setNotification] = useState<string | null>(null);
+  const [restoredDraft, setRestoredDraft] = useState<PendingSasPayDraft | null>(null);
+  const [restoredStep, setRestoredStep] = useState<'checkout' | 'success' | undefined>(undefined);
 
   // Hidden Admin Panel triggers: Ctrl+Shift+A or #admin in URL
   useEffect(() => {
@@ -133,6 +142,70 @@ export default function App() {
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('hashchange', checkHashOrQuery);
+    };
+  }, []);
+
+  // Verify and finalize SasPay payment when returning via return_url
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const isSasPayReturn = params.get('saspay_return') === '1';
+    const draftId = params.get('draft');
+    if (!isSasPayReturn && !draftId) return;
+
+    // Strip SasPay return query params cleanly while preserving lang if set
+    const cleanParams = new URLSearchParams();
+    const langParam = params.get('lang');
+    if (langParam === 'fr' || langParam === 'en') {
+      cleanParams.set('lang', langParam);
+    }
+    const nextSearch = cleanParams.toString() ? `?${cleanParams.toString()}` : '';
+    try {
+      window.history.replaceState(null, '', `${window.location.pathname}${nextSearch}`);
+    } catch (_) {}
+
+    const draft = loadPendingPaymentDraft(draftId);
+    if (!draft) return;
+
+    let cancelled = false;
+    (async () => {
+      const result = await fetchSasPayStatus(draft.sessionId, draft.kind || 'checkout');
+      if (cancelled) return;
+
+      if (result.state === 'paid') {
+        const confirmedProp: Property = sanitizePropertyForPersistence({
+          ...draft.property,
+          paymentStatus: 'PAID',
+          paymentReference: draft.sessionId,
+          paidAt: new Date().toISOString(),
+        });
+        try {
+          await setDoc(doc(db, 'properties', confirmedProp.id), confirmedProp);
+        } catch (err) {
+          console.warn('Firestore save on SasPay return error:', err);
+        }
+        clearPendingPaymentDraft();
+        setPropertiesList((prev) => [confirmedProp, ...prev.filter((p) => p.id !== confirmedProp.id)]);
+        setRestoredDraft({ ...draft, property: confirmedProp });
+        setRestoredStep('success');
+        setIsListPropertyOpen(true);
+      } else if (result.state === 'pending' || result.state === 'error') {
+        setRestoredDraft(draft);
+        setRestoredStep('checkout');
+        setIsListPropertyOpen(true);
+      } else {
+        clearPendingPaymentDraft();
+        setNotification(
+          lang === 'fr'
+            ? 'La session de paiement SasPay a expiré ou a été annulée.'
+            : 'The SasPay payment session expired or was cancelled.'
+        );
+        setTimeout(() => setNotification(null), 5000);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -610,10 +683,20 @@ export default function App() {
         {isListPropertyOpen && (
           <ListPropertyModal
             isOpen={isListPropertyOpen}
-            onClose={() => setIsListPropertyOpen(false)}
+            onClose={() => {
+              setIsListPropertyOpen(false);
+              setRestoredDraft(null);
+              setRestoredStep(undefined);
+            }}
             onAddProperty={handleAddProperty}
             lang={lang}
             t={t.modals.listProperty}
+            restoredDraft={restoredDraft}
+            restoredStep={restoredStep}
+            onClearRestoredDraft={() => {
+              setRestoredDraft(null);
+              setRestoredStep(undefined);
+            }}
           />
         )}
 

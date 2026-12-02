@@ -111,6 +111,25 @@ export const SASPAY_MINIMUM_AMOUNTS: Record<string, number> = {
   KES: 50,
   MGA: 1600,
   MUR: 20,
+  RWF: 500,
+  UGX: 1500,
+  TZS: 1000,
+  ZMW: 10,
+  MWK: 700,
+  MZN: 30,
+  SLE: 10,
+  SLL: 8000,
+};
+
+const EXTRA_CURRENCY_RATE_TO_USD: Record<string, number> = {
+  RWF: 0.00073,
+  UGX: 0.00027,
+  TZS: 0.00038,
+  ZMW: 0.037,
+  MWK: 0.00057,
+  MZN: 0.0156,
+  SLE: 0.044,
+  SLL: 0.000044,
 };
 
 /**
@@ -154,6 +173,14 @@ export function getCountryIsoCode(countryNameOrCode?: string): string | null {
   if (lower.includes('kenya')) return 'KE';
   if (lower.includes('madagascar')) return 'MG';
   if (lower.includes('maurice') || lower.includes('mauritius')) return 'MU';
+  if (lower.includes('rwanda')) return 'RW';
+  if (lower.includes('ouganda') || lower.includes('uganda')) return 'UG';
+  if (lower.includes('tanzanie') || lower.includes('tanzania')) return 'TZ';
+  if (lower.includes('zambie') || lower.includes('zambia')) return 'ZM';
+  if (lower.includes('malawi')) return 'MW';
+  if (lower.includes('mozambique')) return 'MZ';
+  if (lower.includes('niger')) return 'NE';
+  if (lower.includes('sierra')) return 'SL';
   return null;
 }
 
@@ -161,28 +188,51 @@ export function getCountryIsoCode(countryNameOrCode?: string): string | null {
  * Converts a base amount in XAF to the target currency based on exchange rates,
  * rounding to clean integers or 2 decimal places, and enforcing gateway minimums.
  */
-export function convertXafToCurrency(amountXaf: number, targetCurrencyCode: string): number {
-  const targetCurr = getCurrency(targetCurrencyCode);
-  const minGateway = SASPAY_MINIMUM_AMOUNTS[targetCurr.code] ?? 0;
+export function convertXafToCurrency(
+  amountXaf: number,
+  targetCurrencyCode: string,
+  overrideMin?: number
+): number {
+  const code = String(targetCurrencyCode || 'XAF').trim().toUpperCase();
+  const matchedCurrency = CURRENCIES.find((c) => c.code.toUpperCase() === code);
+  const minGateway = Math.max(SASPAY_MINIMUM_AMOUNTS[code] ?? 0, overrideMin ?? 0);
 
-  if (targetCurr.code === 'XAF' || targetCurr.code === 'XOF') {
+  if (code === 'XAF' || code === 'XOF') {
     return Math.max(amountXaf, minGateway);
   }
 
+  const rateToUSD = matchedCurrency?.rateToUSD ?? EXTRA_CURRENCY_RATE_TO_USD[code] ?? 1.0;
   const xafCurr = getCurrency('XAF');
   const amountUsd = amountXaf * (xafCurr.rateToUSD || 0.00165);
-  const converted = amountUsd / (targetCurr.rateToUSD || 1.0);
+  const converted = amountUsd / (rateToUSD || 1.0);
 
   let rawResult: number;
-  // If currency doesn't use decimals (GNF, CDF, JPY, etc.), round to whole number
-  if (['GNF', 'CDF', 'JPY', 'XOF', 'XAF', 'RWF', 'UGX'].includes(targetCurr.code)) {
+  if (['GNF', 'CDF', 'JPY', 'XOF', 'XAF', 'RWF', 'UGX', 'TZS', 'MWK', 'SLL'].includes(code)) {
     rawResult = Math.round(converted / 50) * 50 || Math.round(converted);
   } else {
-    // Otherwise, 2 decimal places (e.g. 1.00 EUR, 0.85 USD)
     rawResult = Math.round(converted * 100) / 100;
   }
 
   return Math.max(rawResult, minGateway);
+}
+
+export function computeSoftpayAmount(
+  amountXaf: number,
+  currencyCode: string,
+  networkMinAmount: number = 0
+): { amount: number; amountString: string; currency: string; formatted: string } {
+  const code = String(currencyCode || 'XOF').trim().toUpperCase();
+  const amount = convertXafToCurrency(amountXaf, code, networkMinAmount);
+  const formatted =
+    code === 'XAF' || code === 'XOF'
+      ? `${amount.toLocaleString('fr-FR')} FCFA`
+      : `${amount.toLocaleString('fr-FR')} ${code}`;
+  return {
+    amount,
+    amountString: amount.toFixed(2),
+    currency: code,
+    formatted,
+  };
 }
 
 /**
