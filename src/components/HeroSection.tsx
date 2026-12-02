@@ -7,13 +7,17 @@ interface HeroSectionProps {
   onExploreProperties: () => void;
   onHowItWorks: () => void;
   t: Translations['hero'];
+  heroImageUrl?: string;
 }
 
 export const HeroSection: React.FC<HeroSectionProps> = ({
   onExploreProperties,
   onHowItWorks,
   t,
+  heroImageUrl,
 }) => {
+  const activeHeroImage = heroImageUrl && heroImageUrl.trim() ? heroImageUrl.trim() : heroImage;
+
   return (
     <div className="relative w-full bg-[#f8fafc] overflow-hidden">
       {/* Container with relative framing */}
@@ -21,7 +25,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
         {/* Background Image of Luxury House at Dusk */}
         <div className="absolute inset-0 z-0">
           <img
-            src={heroImage}
+            src={activeHeroImage}
             alt="Luxury contemporary architectural villa at dusk with illuminated pool"
             referrerPolicy="no-referrer"
             fetchPriority="high"
@@ -44,36 +48,46 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-12 sm:pt-16 lg:pt-20 pb-28 lg:pb-32">
           <div className="max-w-xl">
             {/* Main Headline */}
-            <h1 className="text-4xl sm:text-5xl lg:text-[46px] font-extrabold text-[#101827] tracking-tight leading-[1.12]">
-              {t.headingPart1}
-              <br />
-              {t.headingPart2}{' '}
-              <span className="text-[#1D58A7]">{t.headingHighlight}</span>
-            </h1>
+            {(t.headingPart1 || t.headingPart2 || t.headingHighlight) && (
+              <h1 className="text-4xl sm:text-5xl lg:text-[46px] font-extrabold text-[#101827] tracking-tight leading-[1.12]">
+                {t.headingPart1}
+                {t.headingPart1 && (t.headingPart2 || t.headingHighlight) && <br />}
+                {t.headingPart2}{' '}
+                <span className="text-[#1D58A7]">{t.headingHighlight}</span>
+              </h1>
+            )}
 
             {/* Sub-headline description */}
-            <p className="mt-4 text-sm sm:text-[15px] text-slate-700 font-normal leading-relaxed max-w-md">
-              {t.description}
-            </p>
+            {Boolean(t.description) && (
+              <p className="mt-4 text-sm sm:text-[15px] text-slate-700 font-normal leading-relaxed max-w-md">
+                {t.description}
+              </p>
+            )}
 
             {/* Action Buttons */}
-            <div className="mt-6 sm:mt-7 flex flex-wrap items-center gap-3.5">
-              <button
-                onClick={onExploreProperties}
-                className="bg-[#082653] hover:bg-[#16477F] text-white text-xs sm:text-[13px] font-semibold px-5 py-3 rounded-md transition-all shadow-sm hover:shadow flex items-center gap-2 group cursor-pointer"
-              >
-                <span>{t.exploreProperties}</span>
-                <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
-              </button>
+            {(t.exploreProperties || t.howItWorks) && (
+              <div className="mt-6 sm:mt-7 flex flex-wrap items-center gap-3.5">
+                {Boolean(t.exploreProperties) && (
+                  <button
+                    onClick={onExploreProperties}
+                    className="bg-[#082653] hover:bg-[#16477F] text-white text-xs sm:text-[13px] font-semibold px-5 py-3 rounded-md transition-all shadow-sm hover:shadow flex items-center gap-2 group cursor-pointer"
+                  >
+                    <span>{t.exploreProperties}</span>
+                    <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                )}
 
-              <button
-                onClick={onHowItWorks}
-                className="bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs sm:text-[13px] font-semibold px-5 py-3 rounded-md transition-colors shadow-2xs flex items-center gap-2 cursor-pointer"
-              >
-                <span>{t.howItWorks}</span>
-                <Play className="w-3.5 h-3.5 text-slate-700 fill-slate-700" />
-              </button>
-            </div>
+                {Boolean(t.howItWorks) && (
+                  <button
+                    onClick={onHowItWorks}
+                    className="bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs sm:text-[13px] font-semibold px-5 py-3 rounded-md transition-colors shadow-2xs flex items-center gap-2 cursor-pointer"
+                  >
+                    <span>{t.howItWorks}</span>
+                    <Play className="w-3.5 h-3.5 text-slate-700 fill-slate-700" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

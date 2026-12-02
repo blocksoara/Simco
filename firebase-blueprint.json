@@ -91,6 +91,24 @@
         "subscribedAt": { "type": "string" }
       },
       "required": ["email"]
+    },
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Owner-editable site content, section visibility, and hidden default listing IDs",
+      "type": "object",
+      "properties": {
+        "hiddenPropertyIds": { "type": "array" },
+        "sections": { "type": "object" },
+        "announcement": { "type": "object" },
+        "hero": { "type": "object" },
+        "featured": { "type": "object" },
+        "valuationBanner": { "type": "object" },
+        "whyChooseUs": { "type": "object" },
+        "newsletter": { "type": "object" },
+        "footer": { "type": "object" },
+        "socials": { "type": "object" },
+        "updatedAt": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -117,6 +135,10 @@
     "/newsletter_subscribers/{subscriberId}": {
       "schema": "NewsletterSubscriber",
       "description": "Newsletter subscribers collection"
+    },
+    "/site_settings/{settingId}": {
+      "schema": "SiteSettings",
+      "description": "Dynamic site copy, images, section visibility, and deleted seed IDs"
     }
   }
 }

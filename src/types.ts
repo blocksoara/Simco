@@ -53,3 +53,84 @@ export interface SearchFilters {
   beds: string;
   baths: string;
 }
+
+export interface LocalizedTextOverride {
+  fr?: string;
+  en?: string;
+}
+
+export interface SiteContentConfig {
+  hiddenPropertyIds?: string[];
+  sections?: {
+    showAnnouncementBar?: boolean;
+    showBenefitsRow?: boolean;
+    showFeaturedProperties?: boolean;
+    showValuationBanner?: boolean;
+    showWhyChooseUs?: boolean;
+    showNewsletter?: boolean;
+  };
+  announcement?: {
+    trusted?: LocalizedTextOverride;
+    rated?: LocalizedTextOverride;
+    freeValuation?: LocalizedTextOverride;
+    phone?: string;
+  };
+  hero?: {
+    headingPart1?: LocalizedTextOverride;
+    headingPart2?: LocalizedTextOverride;
+    headingHighlight?: LocalizedTextOverride;
+    description?: LocalizedTextOverride;
+    exploreProperties?: LocalizedTextOverride;
+    howItWorks?: LocalizedTextOverride;
+    imageUrl?: string;
+  };
+  featured?: {
+    eyebrow?: LocalizedTextOverride;
+    title?: LocalizedTextOverride;
+    viewAll?: LocalizedTextOverride;
+  };
+  valuationBanner?: {
+    eyebrow?: LocalizedTextOverride;
+    title?: LocalizedTextOverride;
+    description?: LocalizedTextOverride;
+    button?: LocalizedTextOverride;
+    cardEstimateLabel?: LocalizedTextOverride;
+    sampleEstimateAmount?: string;
+    marketTrendBadge?: string;
+    marketTrend?: LocalizedTextOverride;
+    imageUrl?: string;
+  };
+  whyChooseUs?: {
+    eyebrow?: LocalizedTextOverride;
+    title?: LocalizedTextOverride;
+    item1Title?: LocalizedTextOverride;
+    item1Desc?: LocalizedTextOverride;
+    item2Title?: LocalizedTextOverride;
+    item2Desc?: LocalizedTextOverride;
+    item3Title?: LocalizedTextOverride;
+    item3Desc?: LocalizedTextOverride;
+    item4Title?: LocalizedTextOverride;
+    item4Desc?: LocalizedTextOverride;
+  };
+  newsletter?: {
+    title?: LocalizedTextOverride;
+    subtitle?: LocalizedTextOverride;
+    placeholder?: LocalizedTextOverride;
+    button?: LocalizedTextOverride;
+  };
+  footer?: {
+    description?: LocalizedTextOverride;
+    rights?: LocalizedTextOverride;
+    phone?: string;
+    email?: string;
+    address?: string;
+  };
+  socials?: {
+    facebook?: string;
+    instagram?: string;
+    twitter?: string;
+    linkedin?: string;
+  };
+  updatedAt?: string;
+}
+

@@ -48,6 +48,12 @@ service cloud.firestore {
       allow read, update, delete: if true;
     }
 
+    // Dynamic site content & owner configuration
+    match /site_settings/{settingId} {
+      allow read: if true;
+      allow create, update, delete: if true;
+    }
+
     // Default catch-all denies unauthorized access
     match /{document=**} {
       allow read, write: if false;

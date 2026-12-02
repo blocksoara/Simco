@@ -15,7 +15,7 @@ import { WhyChooseUs } from './components/WhyChooseUs.tsx';
 import { Newsletter } from './components/Newsletter.tsx';
 import { Footer } from './components/Footer.tsx';
 import { FEATURED_PROPERTIES } from './data/properties.ts';
-import { Property, SearchFilters } from './types.ts';
+import { Property, SearchFilters, SiteContentConfig } from './types.ts';
 import { Language, translations } from './i18n/translations.ts';
 import { CheckCircle2 } from 'lucide-react';
 import { useAuth } from './contexts/AuthContext.tsx';
@@ -37,6 +37,16 @@ import {
   removeLocalCreatedListingId,
   recordLocalCreatedListingId,
 } from './utils/propertyOwnership.ts';
+import {
+  DEFAULT_SITE_CONTENT,
+  mergeSiteContent,
+  applySiteContentToTranslations,
+  sanitizeSiteContentForFirestore,
+  getLocalHiddenPropertyIds,
+  saveLocalHiddenPropertyIds,
+  loadLocalSiteContentCache,
+  saveLocalSiteContentCache,
+} from './utils/siteContent.ts';
 
 const PropertyDetailModal = lazy(() =>
   import('./components/PropertyDetailModal.tsx').then((m) => ({ default: m.PropertyDetailModal }))
@@ -97,7 +107,32 @@ export default function App() {
     }
   }, [lang]);
 
-  const t = translations[lang];
+  const [siteContent, setSiteContent] = useState<SiteContentConfig>(() => {
+    const cached = loadLocalSiteContentCache();
+    const localHidden = getLocalHiddenPropertyIds();
+    const base = cached || DEFAULT_SITE_CONTENT;
+    return mergeSiteContent({
+      ...base,
+      hiddenPropertyIds: Array.from(
+        new Set([...(base.hiddenPropertyIds || []), ...localHidden])
+      ),
+    });
+  });
+
+  const t = useMemo(
+    () => applySiteContentToTranslations(translations[lang], lang, siteContent),
+    [lang, siteContent]
+  );
+
+  const hiddenPropertyIdsSet = useMemo(
+    () => new Set(siteContent.hiddenPropertyIds || []),
+    [siteContent.hiddenPropertyIds]
+  );
+
+  const hiddenIdsRef = React.useRef<Set<string>>(hiddenPropertyIdsSet);
+  useEffect(() => {
+    hiddenIdsRef.current = hiddenPropertyIdsSet;
+  }, [hiddenPropertyIdsSet]);
 
   const { user, userFavorites, toggleFavoriteInCloud } = useAuth();
 
@@ -226,7 +261,37 @@ export default function App() {
   }, []);
 
   // Dynamic properties collection with Firestore real-time sync
-  const [propertiesList, setPropertiesList] = useState<Property[]>(FEATURED_PROPERTIES);
+  const [propertiesList, setPropertiesList] = useState<Property[]>(() =>
+    FEATURED_PROPERTIES.filter((p) => !hiddenIdsRef.current.has(p.id))
+  );
+
+  // Sync dynamic site content & hidden default listing IDs from Firestore
+  useEffect(() => {
+    try {
+      const contentRef = doc(db, 'site_settings', 'content');
+      const unsub = onSnapshot(
+        contentRef,
+        (docSnap) => {
+          if (!docSnap.exists()) return;
+          const merged = mergeSiteContent(docSnap.data() as Partial<SiteContentConfig>);
+          setSiteContent(merged);
+          saveLocalSiteContentCache(merged);
+          saveLocalHiddenPropertyIds(merged.hiddenPropertyIds || []);
+        },
+        (err) => {
+          console.warn('Firestore onSnapshot site_settings error:', err);
+        }
+      );
+      return () => unsub();
+    } catch (e) {
+      console.warn('Site settings subscription exception:', e);
+    }
+  }, []);
+
+  // Immediately filter out newly hidden properties whenever hiddenPropertyIds changes
+  useEffect(() => {
+    setPropertiesList((prev) => prev.filter((p) => !hiddenPropertyIdsSet.has(p.id)));
+  }, [hiddenPropertyIdsSet]);
 
   // Sync real-time properties from Firestore
   useEffect(() => {
@@ -289,9 +354,13 @@ export default function App() {
           });
 
           const uniqueMap = new Map<string, Property>();
-          firestoreProps.forEach((p) => uniqueMap.set(p.id, p));
+          firestoreProps.forEach((p) => {
+            if (!hiddenIdsRef.current.has(p.id)) {
+              uniqueMap.set(p.id, p);
+            }
+          });
           FEATURED_PROPERTIES.forEach((p) => {
-            if (!uniqueMap.has(p.id)) {
+            if (!uniqueMap.has(p.id) && !hiddenIdsRef.current.has(p.id)) {
               uniqueMap.set(p.id, p);
             }
           });
@@ -346,28 +415,138 @@ export default function App() {
     setPropertiesList((prev) => [newProp, ...prev.filter((p) => p.id !== newProp.id)]);
   };
 
-  // Delete property (removes from Firestore and local state)
-  const handleDeleteProperty = async (propertyId: string) => {
+  // Save site content overrides & visibility settings to Firestore
+  const handleSaveSiteContent = async (nextConfig: SiteContentConfig) => {
+    const merged = mergeSiteContent(nextConfig);
+    const sanitized = sanitizeSiteContentForFirestore(merged);
     try {
-      await deleteDoc(doc(db, 'properties', propertyId));
-      removeLocalCreatedListingId(propertyId);
+      await setDoc(doc(db, 'site_settings', 'content'), sanitized, { merge: true });
     } catch (err) {
       try {
-        handleFirestoreError(err, OperationType.DELETE, `properties/${propertyId}`);
+        handleFirestoreError(err, OperationType.WRITE, 'site_settings/content');
       } catch {
-        // Error already logged in structured FirestoreErrorInfo format
+        // Logged in structured FirestoreErrorInfo format
+      }
+      throw new Error(
+        lang === 'fr'
+          ? 'Impossible d’enregistrer le contenu du site sur le serveur.'
+          : 'Unable to save site content on the server.'
+      );
+    }
+
+    setSiteContent(merged);
+    saveLocalSiteContentCache(merged);
+    saveLocalHiddenPropertyIds(merged.hiddenPropertyIds || []);
+    setNotification({
+      message:
+        lang === 'fr'
+          ? 'Contenu du site mis à jour avec succès !'
+          : 'Site content updated successfully!',
+    });
+    setTimeout(() => setNotification(null), 4000);
+  };
+
+  // Restore deleted default showcase listings
+  const handleRestoreDefaultListings = async () => {
+    const nextConfig: SiteContentConfig = {
+      ...siteContent,
+      hiddenPropertyIds: [],
+    };
+    await handleSaveSiteContent(nextConfig);
+    setPropertiesList((prev) => {
+      const existingIds = new Set(prev.map((p) => p.id));
+      const missingSeeds = FEATURED_PROPERTIES.filter((p) => !existingIds.has(p.id));
+      return [...prev, ...missingSeeds];
+    });
+  };
+
+  // Update any property (admin-created, user-created, or built-in seed listing)
+  const handleUpdateProperty = async (updatedProp: Property) => {
+    const safeProp = sanitizePropertyForPersistence(updatedProp);
+    try {
+      await setDoc(doc(db, 'properties', safeProp.id), safeProp, { merge: true });
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `properties/${safeProp.id}`);
+      } catch {
+        // Logged in structured format
       }
       setNotification({
         message:
           lang === 'fr'
-            ? 'Impossible de supprimer cette annonce (erreur serveur ou droits insuffisants). Veuillez réessayer.'
-            : 'Unable to delete this listing (server error or insufficient permissions). Please try again.',
+            ? 'Impossible de modifier cette annonce (erreur serveur ou droits insuffisants).'
+            : 'Unable to update this listing (server error or insufficient permissions).',
         isError: true,
       });
-      setTimeout(() => {
-        setNotification(null);
-      }, 5000);
-      return;
+      setTimeout(() => setNotification(null), 5000);
+      throw err;
+    }
+
+    setPropertiesList((prev) =>
+      prev.some((p) => p.id === safeProp.id)
+        ? prev.map((p) => (p.id === safeProp.id ? safeProp : p))
+        : [safeProp, ...prev]
+    );
+    if (selectedProperty?.id === safeProp.id) {
+      setSelectedProperty(safeProp);
+    }
+    setNotification({
+      message:
+        lang === 'fr'
+          ? 'Annonce modifiée avec succès !'
+          : 'Listing updated successfully!',
+    });
+    setTimeout(() => setNotification(null), 4000);
+  };
+
+  // Delete property (removes from Firestore, records hidden seed ID if applicable, and updates local state)
+  const handleDeleteProperty = async (propertyId: string) => {
+    const isSeedProperty = FEATURED_PROPERTIES.some((p) => p.id === propertyId);
+
+    try {
+      await deleteDoc(doc(db, 'properties', propertyId));
+      removeLocalCreatedListingId(propertyId);
+    } catch (err) {
+      if (!isSeedProperty) {
+        try {
+          handleFirestoreError(err, OperationType.DELETE, `properties/${propertyId}`);
+        } catch {
+          // Error already logged in structured FirestoreErrorInfo format
+        }
+        setNotification({
+          message:
+            lang === 'fr'
+              ? 'Impossible de supprimer cette annonce (erreur serveur ou droits insuffisants). Veuillez réessayer.'
+              : 'Unable to delete this listing (server error or insufficient permissions). Please try again.',
+          isError: true,
+        });
+        setTimeout(() => {
+          setNotification(null);
+        }, 5000);
+        return;
+      }
+    }
+
+    if (isSeedProperty) {
+      const nextHiddenIds = Array.from(
+        new Set([...(siteContent.hiddenPropertyIds || []), propertyId])
+      );
+      const nextConfig: SiteContentConfig = {
+        ...siteContent,
+        hiddenPropertyIds: nextHiddenIds,
+      };
+      setSiteContent(nextConfig);
+      saveLocalSiteContentCache(nextConfig);
+      saveLocalHiddenPropertyIds(nextHiddenIds);
+      try {
+        await setDoc(
+          doc(db, 'site_settings', 'content'),
+          sanitizeSiteContentForFirestore(nextConfig),
+          { merge: true }
+        );
+      } catch (err) {
+        console.warn('Firestore hiddenPropertyIds sync warning:', err);
+      }
     }
 
     setPropertiesList((prev) => prev.filter((p) => p.id !== propertyId));
@@ -595,12 +774,15 @@ export default function App() {
   return (
     <div className="min-h-screen bg-white text-[#101827] flex flex-col font-sans selection:bg-[#082653] selection:text-white">
       {/* 1. Announcement Bar with EN-FR switcher */}
-      <AnnouncementBar
-        onOpenValuation={() => setIsValuationOpen(true)}
-        lang={lang}
-        setLang={setLang}
-        t={t.announcement}
-      />
+      {siteContent.sections?.showAnnouncementBar !== false && (
+        <AnnouncementBar
+          onOpenValuation={() => setIsValuationOpen(true)}
+          lang={lang}
+          setLang={setLang}
+          t={t.announcement}
+          socialUrls={siteContent.socials}
+        />
+      )}
 
       {/* 2. Navigation Bar */}
       <Navbar
@@ -627,6 +809,7 @@ export default function App() {
           onExploreProperties={handleExploreProperties}
           onHowItWorks={() => setIsHowItWorksOpen(true)}
           t={t.hero}
+          heroImageUrl={siteContent.hero?.imageUrl}
         />
 
         {/* 4. Property Search Panel with Country Filter (overlapping lower hero) */}
@@ -644,37 +827,48 @@ export default function App() {
         />
 
         {/* 5. Benefits Row */}
-        <BenefitsRow t={t.benefits} />
+        {siteContent.sections?.showBenefitsRow !== false && <BenefitsRow t={t.benefits} />}
 
         {/* 6. Featured Properties (4 cards grid with working carousel control) */}
-        <FeaturedProperties
-          properties={displayedProperties}
-          favorites={activeFavorites}
-          onToggleFavorite={handleToggleFavorite}
-          onSelectProperty={(prop) => setSelectedProperty(prop)}
-          onViewAll={() => {
-            setAllPropertiesInitialFilter('all');
-            setIsAllPropertiesOpen(true);
-          }}
-          onResetFilters={handleResetFilters}
-          t={t.featured}
-          lang={lang}
-          currentUserId={user?.uid}
-          currentUserEmail={user?.email || undefined}
-          onDeleteProperty={handleDeleteProperty}
-        />
+        {siteContent.sections?.showFeaturedProperties !== false && (
+          <FeaturedProperties
+            properties={displayedProperties}
+            favorites={activeFavorites}
+            onToggleFavorite={handleToggleFavorite}
+            onSelectProperty={(prop) => setSelectedProperty(prop)}
+            onViewAll={() => {
+              setAllPropertiesInitialFilter('all');
+              setIsAllPropertiesOpen(true);
+            }}
+            onResetFilters={handleResetFilters}
+            t={t.featured}
+            lang={lang}
+            currentUserId={user?.uid}
+            currentUserEmail={user?.email || undefined}
+            onDeleteProperty={handleDeleteProperty}
+          />
+        )}
 
         {/* 7. Home Valuation Promotional Banner */}
-        <HomeValuationBanner
-          onOpenValuation={() => setIsValuationOpen(true)}
-          t={t.valuationBanner}
-        />
+        {siteContent.sections?.showValuationBanner !== false && (
+          <HomeValuationBanner
+            onOpenValuation={() => setIsValuationOpen(true)}
+            t={t.valuationBanner}
+            bannerImageUrl={siteContent.valuationBanner?.imageUrl}
+            sampleEstimateAmount={siteContent.valuationBanner?.sampleEstimateAmount}
+            marketTrendBadge={siteContent.valuationBanner?.marketTrendBadge}
+          />
+        )}
 
         {/* 8. Why Choose Us (4 columns) */}
-        <WhyChooseUs t={t.whyChooseUs} />
+        {siteContent.sections?.showWhyChooseUs !== false && (
+          <WhyChooseUs t={t.whyChooseUs} />
+        )}
 
         {/* 9. Newsletter Subscription */}
-        <Newsletter t={t.newsletter} />
+        {siteContent.sections?.showNewsletter !== false && (
+          <Newsletter t={t.newsletter} />
+        )}
       </main>
 
       {/* 10. Multi-column Footer */}
@@ -685,6 +879,10 @@ export default function App() {
         setLang={setLang}
         t={t.footer}
         onTriggerAdmin={() => setIsAdminModalOpen(true)}
+        contactPhone={siteContent.footer?.phone}
+        contactEmail={siteContent.footer?.email}
+        officeAddress={siteContent.footer?.address}
+        socialUrls={siteContent.socials}
       />
 
       {/* Lazy-loaded Modals (only downloaded and mounted when opened) */}
@@ -780,10 +978,14 @@ export default function App() {
             onClose={() => setIsAdminModalOpen(false)}
             properties={propertiesList}
             onAddProperty={handleAddProperty}
+            onUpdateProperty={handleUpdateProperty}
             onDeleteProperty={handleDeleteProperty}
             onSelectProperty={(prop) => {
               setSelectedProperty(prop);
             }}
+            siteContent={siteContent}
+            onSaveSiteContent={handleSaveSiteContent}
+            onRestoreDefaultListings={handleRestoreDefaultListings}
             isAdminAuthenticated={isAdminAuthenticated}
             setIsAdminAuthenticated={setIsAdminAuthenticated}
             lang={lang}

@@ -33,8 +33,11 @@ import {
   ChevronRight,
   LogOut,
   Sliders,
+  Edit3,
+  Layout,
+  RotateCcw,
 } from 'lucide-react';
-import { Property, PropertyStatus } from '../types.ts';
+import { Property, PropertyStatus, SiteContentConfig } from '../types.ts';
 import { Language, getAllCountriesList } from '../i18n/translations.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 import {
@@ -42,11 +45,7 @@ import {
   doc,
   setDoc,
   deleteDoc,
-  updateDoc,
   getDocs,
-  query,
-  orderBy,
-  limit,
 } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase.ts';
 import { signInWithEmailAndPassword } from 'firebase/auth';
@@ -56,15 +55,22 @@ import {
   getDefaultCurrencyForCountry,
   getCurrency,
 } from '../data/currencies.ts';
-import { compressImage, formatVideoEmbedUrl } from '../utils/media.ts';
+import { compressImage } from '../utils/media.ts';
+import { sanitizePropertyForPersistence } from '../utils/saspayClient.ts';
+import { AdminPropertyEditModal } from './AdminPropertyEditModal.tsx';
+import { AdminSiteContentEditor } from './AdminSiteContentEditor.tsx';
 
 interface HiddenAdminModalProps {
   isOpen: boolean;
   onClose: () => void;
   properties: Property[];
   onAddProperty: (newProp: Property) => void;
+  onUpdateProperty: (updatedProp: Property) => Promise<void> | void;
   onDeleteProperty: (id: string) => Promise<void>;
   onSelectProperty: (prop: Property) => void;
+  siteContent: SiteContentConfig;
+  onSaveSiteContent: (next: SiteContentConfig) => Promise<void>;
+  onRestoreDefaultListings?: () => Promise<void>;
   isAdminAuthenticated: boolean;
   setIsAdminAuthenticated: (val: boolean) => void;
   lang: Language;
@@ -100,14 +106,20 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
   onClose,
   properties,
   onAddProperty,
+  onUpdateProperty,
   onDeleteProperty,
   onSelectProperty,
+  siteContent,
+  onSaveSiteContent,
+  onRestoreDefaultListings,
   isAdminAuthenticated,
   setIsAdminAuthenticated,
   lang,
 }) => {
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState<'publish' | 'properties' | 'leads' | 'security'>('publish');
+  const [activeTab, setActiveTab] = useState<
+    'publish' | 'properties' | 'content' | 'leads' | 'security'
+  >('publish');
 
   // Auth gate states
   const [passcode, setPasscode] = useState('');
@@ -127,7 +139,7 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
   const [city, setCity] = useState('Cannes');
   const [address, setAddress] = useState('Boulevard de la Croisette');
   const [listingType, setListingType] = useState<PropertyStatus>('FOR SALE');
-  const [propertyType, setPropertyType] = useState('Villa d\'Architecte');
+  const [propertyType, setPropertyType] = useState("Villa d'Architecte");
   const [currency, setCurrency] = useState('EUR');
   const [rawPrice, setRawPrice] = useState('4850000');
   const [beds, setBeds] = useState('5');
@@ -160,11 +172,15 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
   const [videoUrl, setVideoUrl] = useState('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   const [isSubmittingProperty, setIsSubmittingProperty] = useState(false);
   const [publishSuccess, setPublishSuccess] = useState(false);
+  const [publishError, setPublishError] = useState<string | null>(null);
 
   // Manage catalogue states
   const [searchTerm, setSearchTerm] = useState('');
   const [catalogueFilter, setCatalogueFilter] = useState<'all' | 'admin' | 'users' | 'FOR SALE' | 'FOR RENT'>('all');
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [editingProperty, setEditingProperty] = useState<Property | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [catalogueError, setCatalogueError] = useState<string | null>(null);
 
   // Leads
   const [valuationLeads, setValuationLeads] = useState<ValuationLead[]>([]);
@@ -398,6 +414,7 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
   const handlePublishAdminProperty = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmittingProperty(true);
+    setPublishError(null);
 
     try {
       const numPrice = parseFloat(rawPrice.replace(/\s+/g, '')) || 1000000;
@@ -407,7 +424,7 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
       const propId = `admin-prop-${Date.now()}`;
       const allImages = [coverImage, ...galleryImages].filter(Boolean);
 
-      const newProp: Property = {
+      const newProp: Property = sanitizePropertyForPersistence({
         id: propId,
         status: listingType,
         price: formattedPrice,
@@ -424,7 +441,10 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
         beds: parseInt(beds) || 4,
         baths: parseInt(baths) || 4,
         sqFt: sqFt.trim() || '400 m²',
-        image: coverImage || allImages[0] || 'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=1600&q=80',
+        image:
+          coverImage ||
+          allImages[0] ||
+          'https://images.unsplash.com/photo-1600585154340-be6161a56a0c?auto=format&fit=crop&w=1600&q=80',
         images: allImages,
         video: videoUrl.trim() || '',
         type: propertyType,
@@ -449,7 +469,7 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
           phone: agentPhone || '+33 4 93 39 00 00',
           email: agentEmail || 'direction@homeluxe.com',
         },
-      };
+      });
 
       // Persist in Firestore
       await setDoc(doc(db, 'properties', propId), newProp);
@@ -461,25 +481,29 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
       setTimeout(() => {
         setPublishSuccess(false);
       }, 4000);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Admin publish property error:', err);
-      alert('Erreur lors de la publication : ' + (err as any).message);
+      setPublishError(
+        err?.message
+          ? `Erreur lors de la publication : ${err.message}`
+          : 'Erreur lors de la publication de cette annonce.'
+      );
     } finally {
       setIsSubmittingProperty(false);
     }
   };
 
-  // Toggle Featured status in Firestore
+  // Toggle Featured status in Firestore (works for both Firestore and default seed listings)
   const handleToggleFeatured = async (property: Property) => {
     setActionLoadingId(property.id);
+    setCatalogueError(null);
     try {
-      const nextFeatured = !property.featured;
-      await updateDoc(doc(db, 'properties', property.id), {
-        featured: nextFeatured,
+      await onUpdateProperty({
+        ...property,
+        featured: !property.featured,
       });
-      property.featured = nextFeatured;
-    } catch (err) {
-      console.warn('Error updating featured in Firestore:', err);
+    } catch (err: any) {
+      setCatalogueError(err?.message || 'Erreur lors de la mise à jour du statut vedette.');
     } finally {
       setActionLoadingId(null);
     }
@@ -488,14 +512,17 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
   // Toggle Status (For Sale <-> For Rent)
   const handleToggleStatus = async (property: Property) => {
     setActionLoadingId(property.id);
+    setCatalogueError(null);
     try {
-      const nextStatus: PropertyStatus = property.status === 'FOR SALE' ? 'FOR RENT' : 'FOR SALE';
-      await updateDoc(doc(db, 'properties', property.id), {
+      const isCurrentlySale = property.status === 'FOR SALE' || property.status === 'À VENDRE';
+      const nextStatus: PropertyStatus = isCurrentlySale ? 'FOR RENT' : 'FOR SALE';
+      await onUpdateProperty({
+        ...property,
         status: nextStatus,
+        period: nextStatus === 'FOR RENT' ? (lang === 'fr' ? '/mois' : '/mo') : '',
       });
-      property.status = nextStatus;
-    } catch (err) {
-      console.warn('Error toggling status in Firestore:', err);
+    } catch (err: any) {
+      setCatalogueError(err?.message || 'Erreur lors du changement de statut.');
     } finally {
       setActionLoadingId(null);
     }
@@ -737,6 +764,18 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
               </button>
 
               <button
+                onClick={() => setActiveTab('content')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 ${
+                  activeTab === 'content'
+                    ? 'bg-amber-500 text-slate-950 shadow-md'
+                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                }`}
+              >
+                <Layout className="w-3.5 h-3.5" />
+                <span>Contenu du Site</span>
+              </button>
+
+              <button
                 onClick={() => setActiveTab('leads')}
                 className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer shrink-0 ${
                   activeTab === 'leads'
@@ -775,6 +814,13 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
                           Elle est désormais visible instantanément par tous les visiteurs sur le site et enregistrée dans Firestore.
                         </p>
                       </div>
+                    </div>
+                  )}
+
+                  {publishError && (
+                    <div className="bg-red-500/10 border border-red-500/40 text-red-300 p-4 rounded-xl flex items-center gap-3 text-xs">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
+                      <span>{publishError}</span>
                     </div>
                   )}
 
@@ -1203,6 +1249,13 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
               {/* TAB 2: MANAGE PROPERTIES & MODERATION */}
               {activeTab === 'properties' && (
                 <div className="space-y-4">
+                  {catalogueError && (
+                    <div className="bg-red-500/10 border border-red-500/40 text-red-300 px-4 py-2.5 rounded-xl text-xs flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{catalogueError}</span>
+                    </div>
+                  )}
+
                   {/* Search and Filters Bar */}
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-[#041a38] p-4 rounded-xl border border-slate-800">
                     <div className="relative flex-1 max-w-md">
@@ -1238,6 +1291,18 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
                             : 'À Louer'}
                         </button>
                       ))}
+
+                      {(siteContent.hiddenPropertyIds?.length || 0) > 0 && onRestoreDefaultListings && (
+                        <button
+                          type="button"
+                          onClick={onRestoreDefaultListings}
+                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 border border-amber-500/30 flex items-center gap-1.5 cursor-pointer"
+                          title="Restaurer les annonces démo supprimées"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Restaurer ({siteContent.hiddenPropertyIds?.length})</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1300,7 +1365,7 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
                         </div>
 
                         {/* Actions for this property */}
-                        <div className="flex items-center gap-2 shrink-0 w-full md:w-auto justify-end border-t md:border-t-0 pt-3 md:pt-0 border-slate-800">
+                        <div className="flex flex-wrap items-center gap-2 shrink-0 w-full md:w-auto justify-end border-t md:border-t-0 pt-3 md:pt-0 border-slate-800">
                           {/* Toggle Featured */}
                           <button
                             type="button"
@@ -1330,6 +1395,17 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
                             <RefreshCw className="w-3.5 h-3.5" />
                           </button>
 
+                          {/* Edit */}
+                          <button
+                            type="button"
+                            onClick={() => setEditingProperty(prop)}
+                            className="px-3 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold border border-amber-500/30 transition-colors cursor-pointer flex items-center gap-1"
+                            title="Modifier cette annonce"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Modifier</span>
+                          </button>
+
                           {/* View */}
                           <button
                             type="button"
@@ -1343,19 +1419,46 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
                             <span>Voir</span>
                           </button>
 
-                          {/* Delete */}
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              if (window.confirm(`Supprimer définitivement l'annonce "${prop.address}" ?`)) {
-                                await onDeleteProperty(prop.id);
-                              }
-                            }}
-                            className="p-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 transition-colors cursor-pointer"
-                            title="Supprimer cette annonce"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {/* Inline Delete Confirmation */}
+                          {confirmDeleteId === prop.id ? (
+                            <div className="flex items-center gap-1.5 bg-red-500/10 border border-red-500/40 rounded-lg px-2 py-1">
+                              <button
+                                type="button"
+                                disabled={actionLoadingId === prop.id}
+                                onClick={async () => {
+                                  setActionLoadingId(prop.id);
+                                  setCatalogueError(null);
+                                  try {
+                                    await onDeleteProperty(prop.id);
+                                    setConfirmDeleteId(null);
+                                  } catch (err: any) {
+                                    setCatalogueError(err?.message || 'Erreur lors de la suppression.');
+                                  } finally {
+                                    setActionLoadingId(null);
+                                  }
+                                }}
+                                className="px-2 py-1 rounded bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                Supprimer
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                              >
+                                Annuler
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(prop.id)}
+                              className="p-2 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 transition-colors cursor-pointer"
+                              title="Supprimer cette annonce"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1363,7 +1466,17 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
                 </div>
               )}
 
-              {/* TAB 3: LEADS & INQUIRIES */}
+              {/* TAB 3: SITE CONTENT MANAGEMENT */}
+              {activeTab === 'content' && (
+                <AdminSiteContentEditor
+                  siteContent={siteContent}
+                  onSaveSiteContent={onSaveSiteContent}
+                  hiddenListingsCount={siteContent.hiddenPropertyIds?.length || 0}
+                  onRestoreDefaultListings={onRestoreDefaultListings}
+                />
+              )}
+
+              {/* TAB 4: LEADS & INQUIRIES */}
               {activeTab === 'leads' && (
                 <div className="space-y-6">
                   <div className="flex items-center justify-between">
@@ -1580,6 +1693,15 @@ export const HiddenAdminModal: React.FC<HiddenAdminModalProps> = ({
           </div>
         )}
       </div>
+
+      {editingProperty && (
+        <AdminPropertyEditModal
+          property={editingProperty}
+          lang={lang}
+          onCancel={() => setEditingProperty(null)}
+          onSave={onUpdateProperty}
+        />
+      )}
     </div>
   );
 };

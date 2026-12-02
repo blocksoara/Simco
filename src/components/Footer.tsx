@@ -1,6 +1,7 @@
 import React from 'react';
 import { Phone, Mail, MapPin, Facebook, Instagram, Twitter, Linkedin, Globe } from 'lucide-react';
 import { Language, Translations } from '../i18n/translations.ts';
+import { SiteContentConfig } from '../types.ts';
 
 interface FooterProps {
   onNavigate: (section: string) => void;
@@ -9,6 +10,10 @@ interface FooterProps {
   setLang?: (lang: Language) => void;
   t: Translations['footer'];
   onTriggerAdmin?: () => void;
+  contactPhone?: string;
+  contactEmail?: string;
+  officeAddress?: string;
+  socialUrls?: SiteContentConfig['socials'];
 }
 
 export const Footer: React.FC<FooterProps> = ({
@@ -18,7 +23,21 @@ export const Footer: React.FC<FooterProps> = ({
   setLang,
   t,
   onTriggerAdmin,
+  contactPhone,
+  contactEmail,
+  officeAddress,
+  socialUrls,
 }) => {
+  const phoneValue = contactPhone !== undefined ? contactPhone : '(800) 123-4567';
+  const emailValue = contactEmail !== undefined ? contactEmail : 'info@homeluxe.com';
+  const addressValue =
+    officeAddress !== undefined
+      ? officeAddress
+      : '123 Real Estate Blvd, Suite 100, Los Angeles, CA 90001';
+  const fbUrl = socialUrls?.facebook !== undefined ? socialUrls.facebook : 'https://facebook.com';
+  const igUrl = socialUrls?.instagram !== undefined ? socialUrls.instagram : 'https://instagram.com';
+  const twUrl = socialUrls?.twitter !== undefined ? socialUrls.twitter : 'https://twitter.com';
+  const liUrl = socialUrls?.linkedin !== undefined ? socialUrls.linkedin : 'https://linkedin.com';
   const clickCountRef = React.useRef(0);
   const clickTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -72,49 +91,61 @@ export const Footer: React.FC<FooterProps> = ({
               </div>
             </div>
 
-            <p className="text-xs text-slate-300/80 leading-relaxed mt-4 max-w-xs">
-              {t.description}
-            </p>
+            {Boolean(t.description) && (
+              <p className="text-xs text-slate-300/80 leading-relaxed mt-4 max-w-xs">
+                {t.description}
+              </p>
+            )}
 
             {/* Social Icons */}
-            <div className="flex items-center gap-3 mt-5">
-              <a
-                href="https://facebook.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
-                aria-label="Facebook"
-              >
-                <Facebook className="w-3.5 h-3.5" />
-              </a>
-              <a
-                href="https://instagram.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
-                aria-label="Instagram"
-              >
-                <Instagram className="w-3.5 h-3.5" />
-              </a>
-              <a
-                href="https://twitter.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
-                aria-label="Twitter"
-              >
-                <Twitter className="w-3.5 h-3.5" />
-              </a>
-              <a
-                href="https://linkedin.com"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
-                aria-label="LinkedIn"
-              >
-                <Linkedin className="w-3.5 h-3.5" />
-              </a>
-            </div>
+            {(fbUrl || igUrl || twUrl || liUrl) && (
+              <div className="flex items-center gap-3 mt-5">
+                {fbUrl && (
+                  <a
+                    href={fbUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
+                    aria-label="Facebook"
+                  >
+                    <Facebook className="w-3.5 h-3.5" />
+                  </a>
+                )}
+                {igUrl && (
+                  <a
+                    href={igUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
+                    aria-label="Instagram"
+                  >
+                    <Instagram className="w-3.5 h-3.5" />
+                  </a>
+                )}
+                {twUrl && (
+                  <a
+                    href={twUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
+                    aria-label="Twitter"
+                  >
+                    <Twitter className="w-3.5 h-3.5" />
+                  </a>
+                )}
+                {liUrl && (
+                  <a
+                    href={liUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-8 h-8 rounded-full bg-[#0a274e] hover:bg-[#16477F] flex items-center justify-center text-slate-200 hover:text-white transition-colors"
+                    aria-label="LinkedIn"
+                  >
+                    <Linkedin className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Column 2: Quick Links */}
@@ -264,28 +295,32 @@ export const Footer: React.FC<FooterProps> = ({
               {t.contactUs}
             </h4>
             <div className="space-y-2.5 text-xs text-slate-300">
-              <a
-                href="tel:8001234567"
-                className="flex items-center gap-2 hover:text-white transition-colors"
-              >
-                <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>(800) 123-4567</span>
-              </a>
+              {Boolean(phoneValue) && (
+                <a
+                  href={`tel:${phoneValue.replace(/[^\d+]/g, '')}`}
+                  className="flex items-center gap-2 hover:text-white transition-colors"
+                >
+                  <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>{phoneValue}</span>
+                </a>
+              )}
 
-              <a
-                href="mailto:info@homeluxe.com"
-                className="flex items-center gap-2 hover:text-white transition-colors"
-              >
-                <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>info@homeluxe.com</span>
-              </a>
+              {Boolean(emailValue) && (
+                <a
+                  href={`mailto:${emailValue}`}
+                  className="flex items-center gap-2 hover:text-white transition-colors"
+                >
+                  <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>{emailValue}</span>
+                </a>
+              )}
 
-              <div className="flex items-start gap-2 text-slate-300">
-                <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-                <span className="leading-relaxed">
-                  123 Real Estate Blvd, Suite 100, Los Angeles, CA 90001
-                </span>
-              </div>
+              {Boolean(addressValue) && (
+                <div className="flex items-start gap-2 text-slate-300">
+                  <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{addressValue}</span>
+                </div>
+              )}
             </div>
           </div>
         </div>
